@@ -30,7 +30,7 @@ from django.db.models import F
 from django.utils import timezone
 
 from .models import FamilyMember, PhoneOTP
-from .services import normalize_phone_number, send_sms_otp
+from .services import deliver_otp, normalize_phone_number
 
 logger = logging.getLogger(__name__)
 
@@ -212,9 +212,6 @@ def send_family_phone_otp(owner, raw_phone, member_id=None, member_name=''):
                 'rate_limited', status=429, extra={'retry_after_seconds': 3600},
             )
 
-        # Retire any still-pending codes for this number so only the newest works.
-        _owner_otps(owner).filter(phone_number=phone, is_verified=False, expires_at__gt=now).update(expires_at=now)
-
         otp = PhoneOTP.objects.create(
             phone_number=phone,
             otp_code=PhoneOTP.generate_otp_code(6),
@@ -224,13 +221,11 @@ def send_family_phone_otp(owner, raw_phone, member_id=None, member_name=''):
             metadata={'owner_id': owner.pk, 'member_id': member_id},
         )
 
-    owner_name = owner.get_full_name() or 'A family member'
-    who = f' {member_name.strip()},' if member_name and member_name.strip() else ''
-    send_sms_otp(phone, otp.otp_code, message=(
-        f"Hi{who} {owner_name} is adding you to their family on 1MinDoc. "
-        f"Share this code with them to confirm your number: {otp.otp_code}. "
-        f"Valid for {otp_expiry_minutes()} minutes."
-    ))
+    # Only the DLT-registered OTP template can be sent, so the text is the standard
+    # one. Older pending codes for this number are retired only once this one is out.
+    error = deliver_otp(otp, also_retire=_owner_otps(owner).filter(phone_number=phone))
+    if error:
+        raise FamilyPhoneError(error.message, error.code, status=error.status)
 
     return otp, {
         'phone_number': phone,

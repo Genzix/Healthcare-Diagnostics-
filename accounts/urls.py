@@ -23,6 +23,9 @@ from .views import (
     AddressSetDefaultView,
     ReverseGeocodeView,
     PlaceSearchView,
+    PlaceAutocompleteView,
+    PlaceDetailsView,
+    PincodeLookupView,
     # Health Card Views
     HealthCardDetailView,
     HealthCardProfileUpdateView,
@@ -79,6 +82,9 @@ urlpatterns = [
     path('api/addresses/', AddressListCreateView.as_view(), name='api_addresses'),
     path('api/addresses/reverse-geocode/', ReverseGeocodeView.as_view(), name='api_addresses_reverse_geocode'),
     path('api/addresses/search/', PlaceSearchView.as_view(), name='api_addresses_search'),
+    path('api/addresses/autocomplete/', PlaceAutocompleteView.as_view(), name='api_addresses_autocomplete'),
+    path('api/addresses/place/', PlaceDetailsView.as_view(), name='api_addresses_place'),
+    path('api/addresses/pincode/<str:pincode>/', PincodeLookupView.as_view(), name='api_addresses_pincode'),
     path('api/addresses/<int:pk>/', AddressDetailView.as_view(), name='api_address_detail'),
     path('api/addresses/<int:pk>/set-default/', AddressSetDefaultView.as_view(), name='api_address_set_default'),
 

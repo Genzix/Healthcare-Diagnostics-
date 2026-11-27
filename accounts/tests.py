@@ -695,3 +695,364 @@ class SavedAddressTests(TestCase):
         self.assertEqual(rows.count(), 1)
         a = rows.get()
         self.assertEqual((a.house, a.area, a.pincode, a.is_default, a.has_location), ('16-32', 'mvpeta', '531001', True, False))
+
+
+# ============================================================================
+# SMS gateway + OTP delivery
+# ============================================================================
+
+import requests as _requests  # noqa: E402
+from django.test import override_settings  # noqa: E402
+
+from . import sms  # noqa: E402
+
+AOC = dict(SMS_PROVIDER='aoc', SMS_API_KEY='test-key-123', SMS_SENDER='CHAKRM', SMS_ROUTE='TRANS',
+           SMS_API_URL='https://gw.example/v1/sms', SMS_MAX_RETRIES=2, OTP_RESEND_WAIT_SECONDS=60)
+
+
+def _resp(status_code=200, body=None, text=None):
+    r = mock.Mock(status_code=status_code)
+    if body is not None:
+        import json
+        r.text = json.dumps(body)
+        r.json.return_value = body
+    else:
+        r.text = text or ''
+        r.json.side_effect = ValueError
+    return r
+
+
+@override_settings(**AOC)
+@mock.patch('accounts.sms.time.sleep')
+class SmsGatewayTests(TestCase):
+
+    def test_msisdn_formats(self, _sleep):
+        for raw in ('9876543210', '+91 98765-43210', '09876543210', '919876543210', '0091 9876543210'):
+            self.assertEqual(sms.to_msisdn(raw), '919876543210')
+        for bad in ('12345', '+15551234567', '5876543210', ''):
+            with self.assertRaises(ValueError):
+                sms.to_msisdn(bad)
+
+    @mock.patch('accounts.sms.requests.get')
+    def test_request_matches_gateway_contract(self, get, _sleep):
+        get.return_value = _resp(body={'status': 'success', 'data': [{'id': 'm-1'}]})
+        res = sms.send_otp('+919876543210', '584920')
+        self.assertEqual((res.status, res.message_id), (sms.SENT, 'm-1'))
+        url = get.call_args.args[0]
+        self.assertEqual(url, 'https://gw.example/v1/sms?apikey=test-key-123&sender=CHAKRM&type=TRANS&to=919876543210'
+                              '&text=Dear%20Customer%2C%20OTP%20for%20your%20mobile%20number%20verification%20is%20'
+                              '584920.%20Regards%2C%20The%20Chakra.')
+        self.assertIsNotNone(get.call_args.kwargs['timeout'])
+
+    @mock.patch('accounts.sms.requests.get')
+    def test_gateway_error_bodies_fail(self, get, _sleep):
+        for r in (_resp(body={'status': 'error', 'message': 'Invalid API key'}),
+                  _resp(body={'error': 'Insufficient balance'}),
+                  _resp(401, body={'message': 'unauthorized'}),
+                  _resp(text='ERROR: invalid sender')):
+            get.return_value = r
+            self.assertEqual(sms.send_otp('9876543210', '111111').status, sms.FAILED)
+
+    @mock.patch('accounts.sms.requests.get')
+    def test_retries_connect_failures_then_succeeds(self, get, _sleep):
+        get.side_effect = [_requests.exceptions.ConnectTimeout('x'), _resp(503, text='busy'),
+                           _resp(body={'status': 'OK'})]
+        self.assertEqual(sms.send_otp('9876543210', '111111').status, sms.SENT)
+        self.assertEqual(get.call_count, 3)
+
+    @mock.patch('accounts.sms.requests.get')
+    def test_read_timeout_is_not_retried(self, get, _sleep):
+        get.side_effect = _requests.exceptions.ReadTimeout('x')
+        res = sms.send_otp('9876543210', '111111')
+        self.assertEqual(res.status, sms.UNKNOWN)
+        self.assertTrue(res.ok)
+        self.assertEqual(get.call_count, 1)
+
+    @mock.patch('accounts.sms.requests.get')
+    def test_secrets_never_logged(self, get, _sleep):
+        get.side_effect = _requests.exceptions.ConnectionError(
+            'Max retries exceeded with url: /v1/sms?apikey=test-key-123 (NewConnectionError)')
+        with self.assertLogs('accounts.sms', level='INFO') as logs:
+            res = sms.send_otp('9876543210', '584920')
+        self.assertEqual(res.status, sms.FAILED)
+        joined = '\n'.join(logs.output)
+        self.assertNotIn('test-key-123', joined)
+        self.assertNotIn('584920', joined)
+        self.assertNotIn('9876543210', joined)
+
+    def test_missing_key_fails_cleanly(self, _sleep):
+        with override_settings(SMS_API_KEY=''):
+            self.assertEqual(sms.send_otp('9876543210', '111111').status, sms.FAILED)
+
+
+@override_settings(**AOC)
+@mock.patch('accounts.sms.time.sleep')
+@mock.patch('accounts.sms.requests.get')
+class OtpDeliveryTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+
+    def test_sms_failure_returns_503_and_allows_immediate_retry(self, get, _sleep):
+        get.return_value = _resp(body={'status': 'failed', 'message': 'DLT template mismatch'})
+        res = self.client.post('/api/register/send-otp/', {'phone_number': '+919811122233'}, format='json')
+        self.assertEqual(res.status_code, 503)
+        self.assertEqual(res.data['code'], 'sms_failed')
+        self.assertFalse(PhoneOTP.objects.filter(phone_number='+919811122233').exists())
+
+        get.return_value = _resp(body={'status': 'success'})
+        res = self.client.post('/api/register/send-otp/', {'phone_number': '+919811122233'}, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data['resend_after_seconds'], 60)
+        self.assertEqual(res.data['otp_expiry_seconds'], 300)
+        self.assertNotIn('debug_otp', res.data)
+        otp = PhoneOTP.objects.get(phone_number='+919811122233')
+        self.assertEqual(otp.metadata['sms']['status'], 'sent')
+
+    def test_cooldown_is_429_with_retry_after(self, get, _sleep):
+        get.return_value = _resp(body={'status': 'success'})
+        self.client.post('/api/register/send-otp/', {'phone_number': '+919811122244'}, format='json')
+        res = self.client.post('/api/register/resend-otp/', {'phone_number': '+919811122244'}, format='json')
+        self.assertEqual(res.status_code, 429)
+        self.assertEqual(res.data['code'], 'resend_cooldown')
+        self.assertIn('Retry-After', res)
+        self.assertRegex(res.data['message'], r'Please wait \d+ second')
+        self.assertEqual(get.call_count, 1)
+
+    def test_failed_resend_keeps_previous_code_valid(self, get, _sleep):
+        get.return_value = _resp(body={'status': 'success'})
+        first, _ = create_and_send_registration_otp('+919811122255')
+        with override_settings(OTP_RESEND_WAIT_SECONDS=0):
+            get.return_value = _resp(body={'status': 'error'})
+            _, err = create_and_send_registration_otp('+919811122255')
+        self.assertEqual(err.code, 'sms_failed')
+        rec, err = verify_registration_otp('+919811122255', first.otp_code)
+        self.assertIsNone(err)
+
+    def test_successful_resend_retires_previous_code(self, get, _sleep):
+        get.return_value = _resp(body={'status': 'success'})
+        first, _ = create_and_send_registration_otp('+919811122266')
+        with override_settings(OTP_RESEND_WAIT_SECONDS=0):
+            second, _ = create_and_send_registration_otp('+919811122266')
+        first.refresh_from_db()
+        self.assertTrue(first.is_expired())
+        self.assertFalse(second.is_expired())
+
+    def test_hourly_cap(self, get, _sleep):
+        get.return_value = _resp(body={'status': 'success'})
+        with override_settings(OTP_RESEND_WAIT_SECONDS=0, OTP_MAX_SENDS_PER_PHONE_PER_HOUR=3):
+            for _ in range(3):
+                self.assertIsNone(create_and_send_registration_otp('+919811122277')[1])
+            _, err = create_and_send_registration_otp('+919811122277')
+        self.assertEqual((err.code, err.status), ('rate_limited', 429))
+        self.assertEqual(get.call_count, 3)
+
+    def test_wrong_code_lock_has_code(self, get, _sleep):
+        get.return_value = _resp(body={'status': 'success'})
+        otp, _ = create_and_send_registration_otp('+919811122288')
+        wrong = '000000' if otp.otp_code != '000000' else '111111'
+        for _ in range(otp.max_attempts - 1):
+            self.assertEqual(verify_registration_otp('+919811122288', wrong)[1].code, 'otp_mismatch')
+        self.assertEqual(verify_registration_otp('+919811122288', wrong)[1].code, 'otp_locked')
+        self.assertEqual(verify_registration_otp('+919811122288', otp.otp_code)[1].code, 'otp_locked')
+
+    def test_login_unknown_number_keeps_contract(self, get, _sleep):
+        res = self.client.post('/api/login/send-otp/', {'phone_number': '+919811122299'}, format='json')
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.data['code'], 'no_account')
+        self.assertIn('No account found', res.data['message'])
+        get.assert_not_called()
+
+    def test_family_otp_uses_dlt_template_and_handles_failure(self, get, _sleep):
+        owner = User.objects.create_user(phone_number='+919876500000', first_name='Asha', is_phone_verified=True)
+        self.client.force_authenticate(owner)
+        get.return_value = _resp(body={'status': 'success'})
+        res = self.client.post('/api/family-members/phone/send-otp/', {'phone_number': '9123400000'})
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertIn('text=Dear%20Customer%2C%20OTP', get.call_args.args[0])
+
+        get.return_value = _resp(500, text='oops')
+        with override_settings(OTP_RESEND_WAIT_SECONDS=0):
+            res = self.client.post('/api/family-members/phone/send-otp/', {'phone_number': '9123400001'})
+        self.assertEqual(res.status_code, 503)
+        self.assertEqual(res.data['code'], 'sms_failed')
+
+
+# ============================================================================
+# Google Maps: autocomplete, place details, reverse geocode, pincode, fallback
+# ============================================================================
+
+def _gresp(body, status_code=200):
+    r = mock.Mock(status_code=status_code)
+    r.json.return_value = body
+    return r
+
+
+@override_settings(GOOGLE_MAPS_API_KEY='test-gmaps-key')
+class GoogleMapsAddressTests(TestCase):
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        self.user = User.objects.create_user(phone_number='+919876500001', first_name='Ravi', is_phone_verified=True)
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+        patcher = mock.patch('accounts.google_maps._http')
+        self.http = patcher.start().return_value
+        self.addCleanup(patcher.stop)
+
+    def test_autocomplete_uses_session_bias_and_parses_matches(self):
+        self.http.request.return_value = _gresp({'suggestions': [
+            {'placePrediction': {
+                'placeId': 'ChIJabc1234567', 'distanceMeters': 820, 'types': ['sublocality'],
+                'structuredFormat': {
+                    'mainText': {'text': 'MVP Colony', 'matches': [{'endOffset': 3}]},  # startOffset omitted = 0
+                    'secondaryText': {'text': 'Visakhapatnam, Andhra Pradesh'},
+                },
+            }},
+            {'queryPrediction': {'text': {'text': 'mvp food'}}},  # ignored
+        ]})
+        res = self.client.get('/api/addresses/autocomplete/?q=mvp&lat=17.74&lng=83.33&session=abcDEF123456')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data['provider'], 'google')
+        [s] = res.data['results']
+        self.assertEqual((s['place_id'], s['title'], s['matches'], s['distance_m']), ('g:ChIJabc1234567', 'MVP Colony', [[0, 3]], 820))
+        body = self.http.request.call_args.kwargs['json']
+        self.assertEqual(body['sessionToken'], 'abcDEF123456')
+        self.assertEqual(body['includedRegionCodes'], ['in'])
+        self.assertEqual(body['locationBias']['circle']['center'], {'latitude': 17.74, 'longitude': 83.33})
+        self.assertEqual(self.http.request.call_args.kwargs['headers']['X-Goog-Api-Key'], 'test-gmaps-key')
+        # Same query again is served from cache.
+        self.client.get('/api/addresses/autocomplete/?q=MVP &lat=17.74&lng=83.33&session=other1234')
+        self.assertEqual(self.http.request.call_count, 1)
+
+    def test_bad_session_token_is_dropped(self):
+        self.http.request.return_value = _gresp({'suggestions': []})
+        self.client.get('/api/addresses/autocomplete/?q=gajuwaka&session=<script>')
+        self.assertNotIn('sessionToken', self.http.request.call_args.kwargs['json'])
+
+    def test_place_details_structures_indian_address(self):
+        self.http.request.return_value = _gresp({
+            'id': 'ChIJabc1234567', 'displayName': {'text': 'Apollo Hospitals'},
+            'formattedAddress': 'Waltair Main Rd, Ram Nagar, Visakhapatnam, Andhra Pradesh 530002, India',
+            'location': {'latitude': 17.7231, 'longitude': 83.3187}, 'types': ['hospital', 'establishment'],
+            'addressComponents': [
+                {'longText': 'Waltair Main Road', 'types': ['route']},
+                {'longText': 'Ram Nagar', 'types': ['sublocality_level_1', 'sublocality', 'political']},
+                {'longText': 'Visakhapatnam', 'types': ['locality', 'political']},
+                {'longText': 'Visakhapatnam', 'types': ['administrative_area_level_2', 'political']},
+                {'longText': 'Andhra Pradesh', 'types': ['administrative_area_level_1', 'political']},
+                {'longText': 'India', 'shortText': 'IN', 'types': ['country', 'political']},
+                {'longText': '530002', 'types': ['postal_code']},
+            ],
+        })
+        res = self.client.get('/api/addresses/place/?place_id=g:ChIJabc1234567&session=abcDEF123456')
+        self.assertEqual(res.status_code, 200, res.data)
+        r = res.data['result']
+        self.assertEqual(r['title'], 'Apollo Hospitals')
+        self.assertEqual(r['area'], 'Waltair Main Road, Ram Nagar')
+        self.assertEqual((r['city'], r['state'], r['pincode'], r['country']), ('Visakhapatnam', 'Andhra Pradesh', '530002', 'IN'))
+        self.assertTrue(r['serviceable_country'])
+        self.assertEqual(self.http.request.call_args.kwargs['params']['sessionToken'], 'abcDEF123456')
+        self.assertIn('addressComponents', self.http.request.call_args.kwargs['headers']['X-Goog-FieldMask'])
+
+    def test_reverse_geocode_skips_plus_code_and_borrows_pincode(self):
+        self.http.request.return_value = _gresp({'status': 'OK', 'results': [
+            {'types': ['plus_code'], 'address_components': [], 'formatted_address': 'PQ7J+2H'},
+            {'types': ['street_address'], 'formatted_address': '12, Sector 6, MVP Colony', 'place_id': 'p1',
+             'geometry': {'location_type': 'ROOFTOP'},
+             'address_components': [
+                 {'long_name': '12', 'types': ['street_number']},
+                 {'long_name': 'Sector 6', 'types': ['sublocality_level_2']},
+                 {'long_name': 'MVP Colony', 'types': ['sublocality_level_1']},
+             ]},
+            {'types': ['postal_code'], 'address_components': [
+                {'long_name': '530017', 'types': ['postal_code']},
+                {'long_name': 'Visakhapatnam', 'types': ['locality']},
+                {'long_name': 'Andhra Pradesh', 'types': ['administrative_area_level_1']},
+            ]},
+        ]})
+        res = self.client.get('/api/addresses/reverse-geocode/?lat=17.7409&lng=83.3361')
+        self.assertEqual(res.status_code, 200, res.data)
+        r = res.data['result']
+        self.assertEqual((r['area'], r['pincode'], r['city'], r['precision']), ('12, Sector 6, MVP Colony', '530017', 'Visakhapatnam', 'rooftop'))
+        self.assertEqual(r['latitude'], 17.7409)
+
+    @mock.patch('accounts.addresses.requests.get')
+    def test_denied_key_opens_breaker_and_falls_back_to_osm(self, osm_get):
+        self.http.request.return_value = _gresp({'status': 'REQUEST_DENIED', 'error_message': 'API key invalid'})
+        osm_get.return_value.raise_for_status.return_value = None
+        osm_get.return_value.json.return_value = {
+            'lat': '17.74', 'lon': '83.33', 'display_name': 'MVP Colony, Visakhapatnam',
+            'address': {'suburb': 'MVP Colony', 'city': 'Visakhapatnam', 'postcode': '530017', 'country_code': 'in'},
+        }
+        res = self.client.get('/api/addresses/reverse-geocode/?lat=17.7409&lng=83.3361')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data['result']['provider'], 'osm')
+        # Breaker is open: the next lookup doesn't touch Google at all.
+        self.client.get('/api/addresses/reverse-geocode/?lat=17.7500&lng=83.3400')
+        self.assertEqual(self.http.request.call_count, 1)
+        self.assertEqual(osm_get.call_count, 2)
+
+    def test_timeouts_trip_breaker_after_three(self):
+        from accounts import google_maps as gm
+        self.http.request.side_effect = _requests.Timeout('slow')
+        for _ in range(3):
+            with self.assertRaises(gm.GoogleMapsError):
+                gm.reverse_geocode(17.7, 83.3)
+        self.assertFalse(gm.is_enabled())
+
+    def test_pincode_lookup_and_negative_cache(self):
+        self.http.request.return_value = _gresp({'status': 'OK', 'results': [{
+            'formatted_address': 'Andhra Pradesh 530017, India', 'geometry': {'location': {'lat': 17.74, 'lng': 83.33}},
+            'address_components': [
+                {'long_name': '530017', 'types': ['postal_code']},
+                {'long_name': 'Visakhapatnam', 'types': ['locality']},
+                {'long_name': 'Visakhapatnam', 'types': ['administrative_area_level_2']},
+                {'long_name': 'Andhra Pradesh', 'types': ['administrative_area_level_1']},
+            ]}]})
+        res = self.client.get('/api/addresses/pincode/530017/')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual((res.data['result']['city'], res.data['result']['state']), ('Visakhapatnam', 'Andhra Pradesh'))
+        self.assertIn('postal_code:530017|country:IN', self.http.request.call_args.kwargs['params']['components'])
+
+        self.http.request.return_value = _gresp({'status': 'ZERO_RESULTS', 'results': []})
+        self.assertEqual(self.client.get('/api/addresses/pincode/999999/').status_code, 404)
+        self.assertEqual(self.client.get('/api/addresses/pincode/999999/').status_code, 404)
+        self.assertEqual(self.http.request.call_count, 2)  # second miss was cached
+        self.assertEqual(self.client.get('/api/addresses/pincode/0123/').status_code, 400)
+
+    def test_requires_auth(self):
+        self.assertEqual(APIClient().get('/api/addresses/autocomplete/?q=mvp').status_code, 401)
+
+
+class OsmAutocompleteFallbackTests(TestCase):
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        self.user = User.objects.create_user(phone_number='+919876500002', is_phone_verified=True)
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+
+    @mock.patch('accounts.addresses.requests.get')
+    def test_osm_suggestions_carry_coordinates(self, get):
+        get.return_value.raise_for_status.return_value = None
+        get.return_value.json.return_value = [{
+            'lat': '17.74', 'lon': '83.33', 'osm_type': 'way', 'osm_id': 42, 'display_name': 'MVP Colony, Visakhapatnam, 530017',
+            'address': {'suburb': 'MVP Colony', 'city': 'Visakhapatnam', 'postcode': '530017', 'country_code': 'in'},
+        }]
+        res = self.client.get('/api/addresses/autocomplete/?q=mvp col&lat=17.7&lng=83.3')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data['provider'], 'osm')
+        [s] = res.data['results']
+        self.assertEqual((s['place_id'], s['title'], s['subtitle']), ('osm:way42', 'MVP Colony', 'Visakhapatnam, 530017'))
+        self.assertEqual(s['matches'], [[0, 3], [4, 7]])
+        self.assertEqual(s['place']['pincode'], '530017')
+        # Details for that id come from cache, no second provider call.
+        res = self.client.get('/api/addresses/place/?place_id=osm:way42')
+        self.assertEqual(res.data['result']['city'], 'Visakhapatnam')
+        self.assertEqual(get.call_count, 1)
+
+    def test_two_letters_skip_osm(self):
+        with mock.patch('accounts.addresses.requests.get') as get:
+            res = self.client.get('/api/addresses/autocomplete/?q=mv')
+        self.assertEqual(res.data['results'], [])
+        get.assert_not_called()

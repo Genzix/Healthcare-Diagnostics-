@@ -14,9 +14,10 @@ Address book rules
 Geocoding
 ---------
 Server-side proxy so the browser never talks to a geocoder directly: one place to
-cache, rate-limit and swap providers. Uses Google Geocoding when
-GOOGLE_MAPS_API_KEY is configured, otherwise OpenStreetMap Nominatim (free; its
-policy allows ~1 request/second, which the cache + gate below respect).
+cache, rate-limit and swap providers. With GOOGLE_MAPS_API_KEY set it uses Google
+(Places API (New) autocomplete + details, Geocoding API for pins and pincodes, see
+google_maps.py). Without it, or while Google is failing, it uses OpenStreetMap
+Nominatim (free; ~1 request/second, which the cache + gate below respect).
 """
 import hashlib
 import logging
@@ -33,6 +34,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import F
 from django.utils import timezone
 
+from . import google_maps as gmaps
 from .models import UserAddress
 
 logger = logging.getLogger(__name__)
@@ -192,15 +194,29 @@ def touch_address(address):
 
 
 # ───────────────────────── geocoding ─────────────────────────
+#
+# Provider chain: Google (accounts/google_maps.py) when a key is configured and
+# its circuit is closed, else OpenStreetMap Nominatim. A failing Google call
+# falls through to Nominatim per request, so users still get an answer.
 
 NOMINATIM = 'https://nominatim.openstreetmap.org'
-GOOGLE_GEOCODE = 'https://maps.googleapis.com/maps/api/geocode/json'
 _gate_lock = threading.Lock()
 _last_call = [0.0]
+
+REVERSE_TTL = 60 * 60 * 24
+SUGGEST_TTL = 60 * 10
+PLACE_TTL = 60 * 60 * 24
+PINCODE_TTL = 60 * 60 * 24 * 30
+PINCODE_MISS_TTL = 60 * 60 * 24
+_MISS = '__miss__'
 
 
 def _user_agent():
     return getattr(settings, 'GEOCODER_USER_AGENT', '1MinDoc-Diagnostics/1.0 (address lookup)')
+
+
+def _unavailable():
+    return AddressError('Location service is unavailable right now. Enter the address manually.', 'geocoder_unavailable', status=503)
 
 
 def _http_get(url, params):
@@ -219,7 +235,7 @@ def _http_get(url, params):
         return r.json()
     except (requests.RequestException, ValueError) as exc:
         logger.warning('Geocoder request failed: %s', exc)
-        raise AddressError('Location service is unavailable right now. Enter the address manually.', 'geocoder_unavailable', status=503)
+        raise _unavailable()
 
 
 def _first(d, *keys):
@@ -248,6 +264,7 @@ def _from_nominatim(item):
     title = _first(a, 'amenity', 'building', 'shop', 'office', 'neighbourhood', 'suburb', 'road', 'village', 'town', 'city') or city
     return {
         'title': title,
+        'house': _first(a, 'building', 'house_name'),
         'area': area,
         'city': city,
         'district': _first(a, 'state_district', 'county'),
@@ -258,38 +275,59 @@ def _from_nominatim(item):
         'latitude': float(item['lat']),
         'longitude': float(item['lon']),
         'place_id': f"osm:{item.get('osm_type', '')}{item.get('osm_id', '')}",
-    }
-
-
-def _from_google(item):
-    comps = {}
-    for c in item.get('address_components', []):
-        for t in c.get('types', []):
-            comps.setdefault(t, c.get('long_name'))
-    area = ', '.join(dict.fromkeys(p for p in [
-        comps.get('street_number'), comps.get('route'), comps.get('sublocality_level_2'),
-        comps.get('sublocality_level_1') or comps.get('neighborhood'),
-    ] if p))
-    loc = item['geometry']['location']
-    city = comps.get('locality') or comps.get('administrative_area_level_3') or comps.get('administrative_area_level_2', '')
-    return {
-        'title': comps.get('premise') or comps.get('sublocality_level_1') or comps.get('route') or city,
-        'area': area,
-        'city': city,
-        'district': comps.get('administrative_area_level_2', ''),
-        'state': comps.get('administrative_area_level_1', ''),
-        'pincode': _clean_pin(comps.get('postal_code')),
-        'country': '',
-        'formatted': item.get('formatted_address', ''),
-        'latitude': loc['lat'],
-        'longitude': loc['lng'],
-        'place_id': f"g:{item.get('place_id', '')}",
+        'precision': 'rooftop' if a.get('house_number') or a.get('building') else ('street' if a.get('road') else 'area'),
+        'types': [t for t in (item.get('category'), item.get('type')) if t],
+        'provider': 'osm',
     }
 
 
 def _google_key():
-    return getattr(settings, 'GOOGLE_MAPS_API_KEY', '') or ''
+    return gmaps.api_key()
 
+
+def _use_google():
+    return gmaps.is_enabled()
+
+
+def _near_key(near, places=2):
+    """~1 km grid for cache keys; None when there is no usable bias."""
+    if not near:
+        return None, ''
+    try:
+        lat, lng = parse_coords(*near)
+    except AddressError:
+        return None, ''
+    return (lat, lng), f'{round(lat, places)}:{round(lng, places)}'
+
+
+def haversine_m(a, b):
+    from math import asin, cos, radians, sin, sqrt
+    (lat1, lng1), (lat2, lng2) = a, b
+    h = sin(radians(lat2 - lat1) / 2) ** 2 + cos(radians(lat1)) * cos(radians(lat2)) * sin(radians(lng2 - lng1) / 2) ** 2
+    return int(2 * 6371000 * asin(sqrt(h)))
+
+
+def _word_matches(text, query):
+    """[start, end] spans of query words that start a word in `text` (for highlighting)."""
+    spans, low = [], text.lower()
+    for word in {w for w in re.split(r'[\s,]+', query.lower()) if len(w) >= 2}:
+        for m in re.finditer(r'(?<![\w])' + re.escape(word), low):
+            spans.append([m.start(), m.end()])
+    spans.sort()
+    merged = []
+    for s, e in spans:
+        if merged and s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    return merged
+
+
+def _normalise_query(q):
+    return re.sub(r'\s+', ' ', (q or '')).strip()[:120]
+
+
+# ── reverse geocode (map pin → address) ──
 
 def reverse_geocode(lat, lng):
     lat, lng = parse_coords(lat, lng)
@@ -299,11 +337,14 @@ def reverse_geocode(lat, lng):
     if hit:
         return hit
 
-    if _google_key():
-        data = _http_get(GOOGLE_GEOCODE, {'latlng': f'{lat},{lng}', 'key': _google_key(), 'region': 'in'})
-        results = data.get('results') or []
-        result = _from_google(results[0]) if results else None
-    else:
+    result = None
+    if _use_google():
+        try:
+            result = gmaps.reverse_geocode(lat, lng)
+        except gmaps.GoogleMapsError as e:
+            logger.info('Google reverse geocode fell back to OSM (%s)', e.kind)
+
+    if result is None:
         data = _http_get(f'{NOMINATIM}/reverse', {
             'format': 'jsonv2', 'lat': lat, 'lon': lng, 'zoom': 18, 'addressdetails': 1,
         })
@@ -313,39 +354,184 @@ def reverse_geocode(lat, lng):
         raise AddressError('We couldn’t find an address here. Move the pin a little.', 'not_found', status=404)
     # Keep the user's exact pin, not the geocoder's snapped point.
     result.update(latitude=lat, longitude=lng, serviceable_country=in_service_country(lat, lng))
-    cache.set(key, result, 60 * 60 * 24)
+    cache.set(key, result, REVERSE_TTL)
     return result
 
 
+# ── autocomplete (type-ahead suggestions) ──
+
+def _osm_suggestions(q, near, limit):
+    params = {'format': 'jsonv2', 'q': q, 'addressdetails': 1, 'countrycodes': 'in', 'limit': limit}
+    if near:
+        nlat, nlng = near
+        d = 0.5  # ~55 km box: prefer, don't restrict, nearby matches
+        params.update(viewbox=f'{nlng - d},{nlat + d},{nlng + d},{nlat - d}', bounded=0)
+    out, seen = [], set()
+    for item in _http_get(f'{NOMINATIM}/search', params) or []:
+        place = _from_nominatim(item)
+        # OSM often has the same locality as a node, a way and a boundary.
+        sig = (place['title'].lower(), place['formatted'].lower())
+        if sig in seen:
+            continue
+        seen.add(sig)
+        place['serviceable_country'] = in_service_country(place['latitude'], place['longitude'])
+        cache.set(f"geo:place:{place['place_id']}", place, PLACE_TTL)
+        title = place['title'] or place['area'] or place['city']
+        rest = place['formatted']
+        if rest.lower().startswith(title.lower()):
+            rest = rest[len(title):].lstrip(', ')
+        out.append({
+            'place_id': place['place_id'],
+            'title': title,
+            'subtitle': rest,
+            'matches': _word_matches(title, q),
+            'distance_m': haversine_m(near, (place['latitude'], place['longitude'])) if near else None,
+            'types': place['types'],
+            # OSM already has the coordinates; the client can skip the details call.
+            'place': place,
+        })
+    return out
+
+
+def autocomplete(query, near=None, session=None, limit=6):
+    """
+    Suggestions for a partly typed address. Each item: place_id, title, subtitle,
+    matches (highlight spans in title), distance_m, types and, when the provider
+    returns coordinates up front, `place` (else resolve with `place_details`).
+    """
+    q = _normalise_query(query)
+    if len(q) < 2:
+        return {'provider': None, 'results': []}
+    limit = max(1, min(int(limit or 6), 8))
+    near, bias = _near_key(near)
+    google = _use_google()
+    provider = 'google' if google else 'osm'
+    if provider == 'osm' and len(q) < 3:
+        return {'provider': provider, 'results': []}  # Nominatim is useless (and rate-limited) for 2 letters
+
+    digest = hashlib.sha1(f'{provider}|{q.lower()}|{bias}|{limit}'.encode()).hexdigest()
+    key = f'geo:ac:{digest}'
+    hit = cache.get(key)
+    if hit is not None:
+        return {'provider': provider, 'results': hit}
+
+    results = None
+    if google:
+        try:
+            results = gmaps.autocomplete(q, session=session, near=near, limit=limit)
+        except gmaps.GoogleMapsError as e:
+            logger.info('Google autocomplete fell back to OSM (%s)', e.kind)
+            provider = 'osm'
+            if len(q) < 3:
+                return {'provider': provider, 'results': []}
+    if results is None:
+        results = _osm_suggestions(q, near, limit)
+
+    cache.set(key, results, SUGGEST_TTL)
+    return {'provider': provider, 'results': results}
+
+
+def place_details(place_id, session=None):
+    """Full structured address + coordinates for a suggestion's place_id."""
+    place_id = (place_id or '').strip()
+    if not place_id or len(place_id) > 320:
+        raise AddressError('Unknown place.', 'invalid_place', field='place_id')
+    key = f'geo:place:{place_id}'
+    hit = cache.get(key)
+    if hit:
+        return hit
+
+    if place_id.startswith('osm:'):
+        m = re.fullmatch(r'osm:(node|way|relation)(\d+)', place_id)
+        if not m:
+            raise AddressError('Unknown place.', 'invalid_place', field='place_id')
+        data = _http_get(f'{NOMINATIM}/lookup', {
+            'format': 'jsonv2', 'addressdetails': 1, 'osm_ids': f'{m.group(1)[0].upper()}{m.group(2)}',
+        })
+        if not data:
+            raise AddressError('That place is no longer available. Search again.', 'not_found', status=404)
+        result = _from_nominatim(data[0])
+    else:
+        if not _google_key():
+            raise AddressError('Unknown place.', 'invalid_place', field='place_id')
+        gid = place_id[2:] if place_id.startswith('g:') else place_id
+        try:
+            result = gmaps.place_details(gid, session=session)
+        except gmaps.GoogleMapsError as e:
+            if e.kind in ('not_found', 'invalid'):
+                raise AddressError('That place is no longer available. Search again.', 'not_found', status=404)
+            raise _unavailable()
+
+    result['serviceable_country'] = in_service_country(result['latitude'], result['longitude'])
+    cache.set(key, result, PLACE_TTL)
+    return result
+
+
+# ── pincode lookup (typed pincode → city / district / state / centroid) ──
+
+def lookup_pincode(pincode):
+    pin = _clean_pin(pincode)
+    if not pin:
+        raise AddressError('Enter a valid 6-digit pincode.', 'invalid_pincode', field='pincode')
+    key = f'geo:pin:{pin}'
+    hit = cache.get(key)
+    if hit == _MISS:
+        raise AddressError('We couldn’t find that pincode. Check it once.', 'not_found', status=404)
+    if hit:
+        return hit
+
+    result = None
+    if _use_google():
+        try:
+            result = gmaps.geocode_pincode(pin)
+        except gmaps.GoogleMapsError as e:
+            if e.kind == 'not_found':
+                cache.set(key, _MISS, PINCODE_MISS_TTL)
+                raise AddressError('We couldn’t find that pincode. Check it once.', 'not_found', status=404)
+            logger.info('Google pincode lookup fell back to OSM (%s)', e.kind)
+
+    if result is None:
+        data = _http_get(f'{NOMINATIM}/search', {
+            'format': 'jsonv2', 'postalcode': pin, 'countrycodes': 'in', 'addressdetails': 1, 'limit': 1,
+        })
+        if not data:
+            cache.set(key, _MISS, PINCODE_MISS_TTL)
+            raise AddressError('We couldn’t find that pincode. Check it once.', 'not_found', status=404)
+        result = _from_nominatim(data[0])
+        result['pincode'] = pin
+
+    payload = {k: result.get(k, '') for k in ('pincode', 'city', 'district', 'state', 'latitude', 'longitude', 'provider')}
+    cache.set(key, payload, PINCODE_TTL)
+    return payload
+
+
+# ── legacy free-text search (kept for older app builds) ──
+
 def search_places(query, near=None, limit=6):
-    q = re.sub(r'\s+', ' ', (query or '')).strip()
+    q = _normalise_query(query)
     if len(q) < 3:
         return []
-    bias = ''
-    if near:
-        try:
-            nlat, nlng = parse_coords(*near)
-            bias = f'{round(nlat, 1)}:{round(nlng, 1)}'
-        except AddressError:
-            near = None
+    near, bias = _near_key(near, places=1)
     digest = hashlib.sha1(f'{q.lower()}|{bias}'.encode()).hexdigest()
     key = f'geo:search:{digest}'
     hit = cache.get(key)
     if hit is not None:
         return hit
 
-    if _google_key():
-        params = {'address': q, 'key': _google_key(), 'region': 'in', 'components': 'country:IN'}
-        data = _http_get(GOOGLE_GEOCODE, params)
-        results = [_from_google(r) for r in (data.get('results') or [])[:limit]]
-    else:
-        params = {'format': 'jsonv2', 'q': q, 'addressdetails': 1, 'countrycodes': 'in', 'limit': limit}
-        if near:
-            nlat, nlng = near
-            d = 0.5  # ~55 km box: prefer, don't restrict, nearby matches
-            params.update(viewbox=f'{nlng - d},{nlat + d},{nlng + d},{nlat - d}', bounded=0)
-        data = _http_get(f'{NOMINATIM}/search', params)
-        results = [_from_nominatim(r) for r in (data or [])]
+    results = None
+    if _use_google():
+        try:
+            results = []
+            for s in gmaps.autocomplete(q, near=near, limit=min(limit, 3)):
+                try:
+                    results.append(place_details(s['place_id']))
+                except AddressError:
+                    continue
+        except gmaps.GoogleMapsError as e:
+            logger.info('Google search fell back to OSM (%s)', e.kind)
+            results = None
+    if results is None:
+        results = [s['place'] for s in _osm_suggestions(q, near, limit)]
 
     cache.set(key, results, 60 * 60)
     return results

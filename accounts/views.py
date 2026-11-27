@@ -40,6 +40,7 @@ from .serializers import (
 from .services import (
     normalize_phone_number,
     create_and_send_registration_otp,
+    otp_timing,
     verify_registration_otp,
     create_user_account,
     create_and_send_login_otp,
@@ -49,7 +50,10 @@ from .services import (
 )
 from .addresses import (
     AddressError,
+    autocomplete as autocomplete_places,
     delete_address,
+    lookup_pincode,
+    place_details,
     reverse_geocode,
     save_address,
     search_places,
@@ -60,6 +64,19 @@ from .family_phone import (
     send_family_phone_otp,
     verify_family_phone_otp,
 )
+
+
+def otp_error_response(error):
+    """Error envelope for the OTP endpoints: {success, code, message, ...extra}."""
+    code = getattr(error, 'code', 'invalid')
+    extra = getattr(error, 'extra', {}) or {}
+    resp = Response(
+        {"success": False, "code": code, "message": str(error), **extra},
+        status=getattr(error, 'status', status.HTTP_400_BAD_REQUEST),
+    )
+    if extra.get('retry_after_seconds'):
+        resp['Retry-After'] = str(extra['retry_after_seconds'])
+    return resp
 
 
 class RegisterSendOTPView(APIView):
@@ -95,22 +112,16 @@ class RegisterSendOTPView(APIView):
         )
 
         if error_message:
-            return Response(
-                {
-                    "success": False,
-                    "message": error_message,
-                },
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            return otp_error_response(error_message)
 
         response_data = {
             "success": True,
             "message": f"OTP sent successfully to {phone_number}.",
             "phone_number": phone_number,
-            "otp_expiry_minutes": getattr(settings, 'OTP_EXPIRY_MINUTES', 5),
+            **otp_timing(),
         }
 
-        # Include OTP in response when SHOW_DEBUG_OTP is enabled (demo, no SMS gateway yet)
+        # Echo the OTP only when SHOW_DEBUG_OTP is on (local/demo). Never enable it in production.
         if getattr(settings, 'SHOW_DEBUG_OTP', False) and otp_record:
             response_data["debug_otp"] = otp_record.otp_code
 
@@ -143,13 +154,7 @@ class RegisterVerifyOTPView(APIView):
         # 1. Verify OTP
         otp_record, error_message = verify_registration_otp(phone_number, otp_code)
         if error_message:
-            return Response(
-                {
-                    "success": False,
-                    "message": error_message,
-                },
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            return otp_error_response(error_message)
 
         # 2. Collect user profile attributes (request overrides earlier metadata)
         stored_metadata = otp_record.metadata if otp_record else {}
@@ -201,19 +206,13 @@ class RegisterResendOTPView(APIView):
         otp_record, error_message = create_and_send_registration_otp(phone_number=phone_number)
 
         if error_message:
-            return Response(
-                {
-                    "success": False,
-                    "message": error_message,
-                },
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            return otp_error_response(error_message)
 
         response_data = {
             "success": True,
             "message": f"A new OTP has been sent to {phone_number}.",
             "phone_number": phone_number,
-            "otp_expiry_minutes": getattr(settings, 'OTP_EXPIRY_MINUTES', 5),
+            **otp_timing(),
         }
         if getattr(settings, 'SHOW_DEBUG_OTP', False) and otp_record:
             response_data["debug_otp"] = otp_record.otp_code
@@ -257,19 +256,13 @@ class LoginSendOTPView(APIView):
         otp_record, error_message = create_and_send_login_otp(phone_number=phone_number)
 
         if error_message:
-            return Response(
-                {
-                    "success": False,
-                    "message": error_message,
-                },
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            return otp_error_response(error_message)
 
         response_data = {
             "success": True,
             "message": f"Login OTP sent successfully to {phone_number}.",
             "phone_number": phone_number,
-            "otp_expiry_minutes": getattr(settings, 'OTP_EXPIRY_MINUTES', 5),
+            **otp_timing(),
         }
         if getattr(settings, 'SHOW_DEBUG_OTP', False) and otp_record:
             response_data["debug_otp"] = otp_record.otp_code
@@ -300,13 +293,7 @@ class LoginVerifyOTPView(APIView):
 
         user, token_key, error_message = verify_login_otp(phone_number, otp_code)
         if error_message:
-            return Response(
-                {
-                    "success": False,
-                    "message": error_message,
-                },
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            return otp_error_response(error_message)
 
         jwt_tokens = get_tokens_for_user(user)
         response_data = {
@@ -345,13 +332,7 @@ class PasswordLoginView(APIView):
 
         user, token_key, error_message = authenticate_with_password(phone_number, password)
         if error_message:
-            return Response(
-                {
-                    "success": False,
-                    "message": error_message,
-                },
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            return otp_error_response(error_message)
 
         jwt_tokens = get_tokens_for_user(user)
         response_data = {
@@ -1553,6 +1534,17 @@ class GeocodeThrottle(UserRateThrottle):
         return self.rate
 
 
+class AutocompleteThrottle(GeocodeThrottle):
+    """Type-ahead fires per keystroke (debounced client side), so it gets its own, larger bucket."""
+    scope = 'geocode_autocomplete'
+    rate = '240/min'
+
+
+def _near(request):
+    lat, lng = request.query_params.get('lat'), request.query_params.get('lng')
+    return (lat, lng) if lat and lng else None
+
+
 def _address_error(e: AddressError):
     body = {"success": False, "code": e.code, "message": e.message, **e.extra}
     if e.field:
@@ -1681,3 +1673,54 @@ class PlaceSearchView(APIView):
         except AddressError as e:
             return _address_error(e)
         return Response({"success": True, "count": len(results), "results": results})
+
+
+class PlaceAutocompleteView(APIView):
+    """
+    GET /api/addresses/autocomplete/?q=..&lat=..&lng=..&session=..
+
+    Type-ahead suggestions, biased to (lat, lng) and restricted to India. Send the
+    same `session` (random 8–64 chars, new one per search) on every keystroke and
+    on the final /place/ call: Google bills the whole search as one session.
+    """
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [AutocompleteThrottle]
+
+    def get(self, request, *args, **kwargs):
+        try:
+            data = autocomplete_places(
+                request.query_params.get('q', ''), near=_near(request),
+                session=request.query_params.get('session'),
+                limit=request.query_params.get('limit') or 6,
+            )
+        except (AddressError, ValueError) as e:
+            if isinstance(e, ValueError):
+                e = AddressError('Invalid request.', 'invalid')
+            return _address_error(e)
+        return Response({"success": True, "count": len(data["results"]), **data})
+
+
+class PlaceDetailsView(APIView):
+    """GET /api/addresses/place/?place_id=..&session=.. → structured address + coordinates."""
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [GeocodeThrottle]
+
+    def get(self, request, *args, **kwargs):
+        try:
+            result = place_details(request.query_params.get('place_id'), session=request.query_params.get('session'))
+        except AddressError as e:
+            return _address_error(e)
+        return Response({"success": True, "result": result})
+
+
+class PincodeLookupView(APIView):
+    """GET /api/addresses/pincode/<pincode>/ → city / district / state / centroid for a typed pincode."""
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [GeocodeThrottle]
+
+    def get(self, request, pincode, *args, **kwargs):
+        try:
+            result = lookup_pincode(pincode)
+        except AddressError as e:
+            return _address_error(e)
+        return Response({"success": True, "result": result})

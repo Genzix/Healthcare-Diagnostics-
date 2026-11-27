@@ -12,6 +12,7 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 from datetime import timedelta
 from pathlib import Path
 import os
+import sys
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -230,4 +231,37 @@ SIMPLE_JWT = {
 OTP_EXPIRY_MINUTES = 5
 OTP_MAX_ATTEMPTS = 5
 OTP_RESEND_WAIT_SECONDS = 60
+OTP_MAX_SENDS_PER_PHONE_PER_HOUR = int(os.getenv('OTP_MAX_SENDS_PER_PHONE_PER_HOUR', '5'))
+
+# SMS gateway (accounts/sms.py). Credentials live in .env only — never commit them.
+# SMS_PROVIDER: 'aoc' (real gateway) or 'console' (prints the OTP; local dev).
+# Defaults to 'aoc' when SMS_API_KEY is set, else 'console'.
+SMS_API_KEY = os.getenv('SMS_API_KEY', '').strip()
+SMS_SENDER = os.getenv('SMS_SENDER', 'CHAKRM').strip()
+SMS_PROVIDER = os.getenv('SMS_PROVIDER', '').strip().lower()
+SMS_API_URL = os.getenv('SMS_API_URL', 'https://api.aoc-portal.com/v1/sms').strip()
+SMS_ROUTE = os.getenv('SMS_ROUTE', 'TRANS').strip()
+# Must match the DLT-registered template exactly; {otp} is replaced with the code.
+SMS_OTP_TEMPLATE = os.getenv(
+    'SMS_OTP_TEMPLATE',
+    'Dear Customer, OTP for your mobile number verification is {otp}. Regards, The Chakra.',
+)
+SMS_CONNECT_TIMEOUT_SECONDS = float(os.getenv('SMS_CONNECT_TIMEOUT_SECONDS', '4'))
+SMS_READ_TIMEOUT_SECONDS = float(os.getenv('SMS_READ_TIMEOUT_SECONDS', '10'))
+SMS_MAX_RETRIES = int(os.getenv('SMS_MAX_RETRIES', '2'))
+
+# Google Maps Platform (accounts/google_maps.py) — SERVER key, kept in .env only.
+# Enable "Places API (New)" and "Geocoding API" for it, and restrict it by server IP
+# (not by HTTP referrer). The browser map uses a separate, referrer-restricted key
+# (VITE_GOOGLE_MAPS_BROWSER_KEY in the frontend). Empty → OpenStreetMap fallback.
+GOOGLE_MAPS_API_KEY = os.getenv('GOOGLE_MAPS_API_KEY', '').strip()
+GOOGLE_MAPS_REGION = os.getenv('GOOGLE_MAPS_REGION', 'in').strip().lower()
+GOOGLE_MAPS_LANGUAGE = os.getenv('GOOGLE_MAPS_LANGUAGE', 'en').strip()
+GOOGLE_MAPS_CONNECT_TIMEOUT = float(os.getenv('GOOGLE_MAPS_CONNECT_TIMEOUT', '3'))
+GOOGLE_MAPS_READ_TIMEOUT = float(os.getenv('GOOGLE_MAPS_READ_TIMEOUT', '5'))
+
+# The test-suite must never hit the real gateway.
+if len(sys.argv) > 1 and sys.argv[1] == 'test':
+    SMS_PROVIDER = 'console'
+    GOOGLE_MAPS_API_KEY = ''
 
