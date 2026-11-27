@@ -132,6 +132,15 @@ class RazorpayFlowTests(TestCase):
         self.assertTrue(res.data['test_mode'])
         self.assertNotIn(KEY_SECRET, json.dumps(res.data))
 
+    @override_settings(RAZORPAY_KEY_ID='', RAZORPAY_KEY_SECRET='')
+    def test_missing_keys_mean_unavailable_not_free(self):
+        res = self.client.get('/api/payments/config/')
+        self.assertEqual((res.data['gateway'], res.data['available'], res.data['key_id']), ('razorpay', False, ''))
+        b = self.make_booking()
+        self.assertEqual(self.client.post(f'/api/bookings/{b.booking_id}/pay-advance/', {}, format='json').status_code, 409)
+        res = self.client.post('/api/payments/razorpay/orders/', {'purpose': 'ADVANCE', 'booking_id': b.booking_id}, format='json')
+        self.assertEqual(res.status_code, 503)
+
     def test_simulated_pay_endpoints_are_locked(self):
         b = self.make_booking()
         for url in (f'/api/bookings/{b.booking_id}/pay-advance/', f'/api/bookings/{b.booking_id}/pay-balance/',

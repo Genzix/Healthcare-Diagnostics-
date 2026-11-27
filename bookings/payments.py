@@ -52,11 +52,16 @@ MIN_AMOUNT_PAISE = 100  # Razorpay minimum: ₹1
 # =====================================================================
 
 def gateway_config():
-    enabled = rzp.is_enabled() and rzp.is_configured()
+    enabled = rzp.is_enabled()
+    ready = enabled and rzp.is_configured()
+    if enabled and not ready:
+        logger.error("PAYMENT_GATEWAY=razorpay but RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET are not set — online payments are OFF.")
     return {
         'gateway': 'razorpay' if enabled else 'simulated',
-        'key_id': rzp.key_id() if enabled else '',
-        'test_mode': rzp.is_test_mode() if enabled else False,
+        # False → keys missing on the server: the UI must refuse online payment, not fake it.
+        'available': ready if enabled else True,
+        'key_id': rzp.key_id() if ready else '',
+        'test_mode': rzp.is_test_mode() if ready else False,
         'currency': 'INR',
         'brand_name': getattr(settings, 'PAYMENT_BRAND_NAME', '1MinDoc'),
         'theme_color': getattr(settings, 'PAYMENT_THEME_COLOR', '#0F766E'),

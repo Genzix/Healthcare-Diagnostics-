@@ -270,10 +270,10 @@ RAZORPAY_WEBHOOK_SECRET = os.getenv('RAZORPAY_WEBHOOK_SECRET', '').strip()
 RAZORPAY_API_BASE = os.getenv('RAZORPAY_API_BASE', 'https://api.razorpay.com/v1').strip()
 RAZORPAY_CONNECT_TIMEOUT = float(os.getenv('RAZORPAY_CONNECT_TIMEOUT', '4'))
 RAZORPAY_READ_TIMEOUT = float(os.getenv('RAZORPAY_READ_TIMEOUT', '15'))
-# 'razorpay' → real checkout (the legacy "mark as paid" endpoints are locked).
-# 'simulated' → local demo without a gateway. Defaults to razorpay when keys are set.
-PAYMENT_GATEWAY = (os.getenv('PAYMENT_GATEWAY', '').strip().lower()
-                   or ('razorpay' if RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET else 'simulated'))
+# 'razorpay' (default) → real checkout; the legacy "mark as paid" endpoints are locked.
+#   Missing keys then mean "online payments unavailable" — never free bookings.
+# 'simulated' → local demo without a gateway. Must be opted into explicitly.
+PAYMENT_GATEWAY = os.getenv('PAYMENT_GATEWAY', 'razorpay').strip().lower() or 'razorpay'
 PAYMENT_BRAND_NAME = os.getenv('PAYMENT_BRAND_NAME', '1MinDoc').strip()
 PAYMENT_THEME_COLOR = os.getenv('PAYMENT_THEME_COLOR', '#0F766E').strip()
 
