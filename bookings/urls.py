@@ -26,7 +26,12 @@ from .views import (
     GroupPayAdvanceView,
     GroupPayAtCollectionView,
     GroupCancelView,
+    PaymentConfigView,
+    GatewayOrderCreateView,
+    GatewayOrderStatusView,
+    GatewayPaymentVerifyView,
 )
+from .webhooks import razorpay_webhook
 
 app_name = 'bookings'
 
@@ -57,6 +62,13 @@ urlpatterns = [
     path('api/bookings/<str:pk>/report/', BookingReportDownloadView.as_view(), name='api_booking_report_str'),
     path('api/bookings/<int:pk>/download-report/', BookingReportDownloadView.as_view(), name='api_booking_download_report_int'),
     path('api/bookings/<str:pk>/download-report/', BookingReportDownloadView.as_view(), name='api_booking_download_report_str'),
+
+    # Online payments (Razorpay)
+    path('api/payments/config/', PaymentConfigView.as_view(), name='api_payments_config'),
+    path('api/payments/razorpay/orders/', GatewayOrderCreateView.as_view(), name='api_razorpay_order_create'),
+    path('api/payments/razorpay/orders/<str:order_id>/', GatewayOrderStatusView.as_view(), name='api_razorpay_order_status'),
+    path('api/payments/razorpay/verify/', GatewayPaymentVerifyView.as_view(), name='api_razorpay_verify'),
+    path('api/payments/razorpay/webhook/', razorpay_webhook, name='api_razorpay_webhook'),
 
     # Notifications
     path('api/notifications/', NotificationListView.as_view(), name='api_notifications_list'),

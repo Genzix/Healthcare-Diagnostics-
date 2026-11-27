@@ -29,8 +29,13 @@ from .serializers import (
     BookingCancelSerializer,
     NotificationSerializer,
     GroupBookingCreateSerializer,
+    GatewayOrderCreateSerializer,
+    GatewayPaymentVerifySerializer,
     group_summary,
 )
+from . import payments as online
+from . import razorpay_gateway as rzp
+from .models import GatewayOrder
 from .services import (
     WorkflowError,
     calculate_booking_pricing,
@@ -99,6 +104,17 @@ def workflow_error_response(exc: WorkflowError):
 def booking_payload(booking, audience, user=None, **extra):
     fresh = booking_queryset().get(pk=booking.pk)
     return {"success": True, "booking": BookingDetailSerializer(fresh, context={'audience': audience, 'user': user}).data, **extra}
+
+
+def simulated_payment_locked():
+    """With a live gateway, money can only be marked paid by a verified gateway payment."""
+    if not rzp.is_enabled():
+        return None
+    return Response({
+        "success": False, "code": "online_payment_required",
+        "message": "Please complete the payment through the secure online checkout.",
+        "order_url": "/api/payments/razorpay/orders/",
+    }, status=status.HTTP_409_CONFLICT)
 
 
 def get_user_booking(user, pk):
@@ -230,6 +246,9 @@ class PayAdvanceView(APIView):
         if not booking:
             return Response({"success": False, "message": "Booking not found."}, status=status.HTTP_404_NOT_FOUND)
 
+        locked = simulated_payment_locked()
+        if locked:
+            return locked
         serializer = AdvancePaymentRequestSerializer(data=request.data)
         if not serializer.is_valid():
             return Response({"success": False, "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
@@ -258,6 +277,9 @@ class PayBalanceView(APIView):
         if not booking:
             return Response({"success": False, "message": "Booking not found."}, status=status.HTTP_404_NOT_FOUND)
 
+        locked = simulated_payment_locked()
+        if locked:
+            return locked
         serializer = BalancePaymentRequestSerializer(data=request.data)
         if not serializer.is_valid():
             return Response({"success": False, "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
@@ -355,6 +377,9 @@ class GroupPayAdvanceView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, group_ref, *args, **kwargs):
+        locked = simulated_payment_locked()
+        if locked:
+            return locked
         serializer = AdvancePaymentRequestSerializer(data=request.data)
         if not serializer.is_valid():
             return Response({"success": False, "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
@@ -400,6 +425,95 @@ class GroupCancelView(APIView):
         except WorkflowError as exc:
             return workflow_error_response(exc)
         return Response(group_payload(request.user, group_ref, message="Booking cancelled successfully."))
+
+
+# =====================================================================
+# Online payments — Razorpay Standard Checkout (see bookings/payments.py)
+# =====================================================================
+
+def _order_result(request, order, **extra):
+    """Settled order → the booking (or household order) exactly as the pay endpoints used to return it."""
+    body = {"success": order.status == GatewayOrder.PAID, "order": online.order_summary(order), **extra}
+    if order.purpose == GatewayOrder.PURPOSE_GROUP_ADVANCE:
+        body.update({k: v for k, v in (group_payload(request.user, order.group_ref) or {}).items() if k != 'success'})
+    elif order.booking_id:
+        body["booking"] = booking_payload(order.booking, wf.PATIENT, user=request.user)["booking"]
+    if order.status == GatewayOrder.PAID:
+        body.setdefault("message", "Payment successful.")
+        return Response(body)
+    body.update({"code": "payment_refunded" if order.status != GatewayOrder.CREATED else "payment_pending",
+                 "message": online.ORDER_MESSAGES[order.status] + (f" Reason: {order.last_error.split(' | ')[0]}" if order.last_error and order.status != GatewayOrder.CREATED else "")})
+    return Response(body, status=status.HTTP_409_CONFLICT if order.status != GatewayOrder.CREATED else status.HTTP_202_ACCEPTED)
+
+
+def _gateway_error_response(exc):
+    return Response({"success": False, "code": "gateway_error", "message": "The payment gateway is not responding. "
+                     "If money was debited, your booking will update automatically within a few minutes."},
+                    status=status.HTTP_502_BAD_GATEWAY)
+
+
+class PaymentConfigView(APIView):
+    """GET /api/payments/config/ — which gateway is live and its public key (never the secret)."""
+    permission_classes = [AllowAny]
+
+    def get(self, request, *args, **kwargs):
+        return Response({"success": True, **online.gateway_config()})
+
+
+class GatewayOrderCreateView(APIView):
+    """
+    POST /api/payments/razorpay/orders/
+    {purpose: ADVANCE | BALANCE, booking_id} or {purpose: GROUP_ADVANCE, group_ref}
+    → Razorpay Checkout options for exactly what is owed right now.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, *args, **kwargs):
+        serializer = GatewayOrderCreateSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response({"success": False, "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
+        data = serializer.validated_data
+        try:
+            order, checkout = online.create_checkout_order(
+                request.user, data['purpose'], booking_ref=data.get('booking_id'), group_ref=data.get('group_ref'),
+            )
+        except WorkflowError as exc:
+            return workflow_error_response(exc)
+        return Response({"success": True, "order": online.order_summary(order), "checkout": checkout},
+                        status=status.HTTP_201_CREATED)
+
+
+class GatewayOrderStatusView(APIView):
+    """GET /api/payments/razorpay/orders/<order_id>/ — current state; open orders are reconciled with Razorpay."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, order_id, *args, **kwargs):
+        order = GatewayOrder.objects.select_related('booking').filter(order_id=order_id, user=request.user).first()
+        if not order:
+            return _not_found()
+        try:
+            order = online.reconcile_order(order)
+        except rzp.GatewayError as exc:
+            return _gateway_error_response(exc)
+        return _order_result(request, order)
+
+
+class GatewayPaymentVerifyView(APIView):
+    """POST /api/payments/razorpay/verify/ — the Checkout `handler` response, verified server-side."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, *args, **kwargs):
+        serializer = GatewayPaymentVerifySerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response({"success": False, "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
+        d = serializer.validated_data
+        try:
+            order = online.verify_checkout_payment(request.user, d['razorpay_order_id'], d['razorpay_payment_id'], d['razorpay_signature'])
+        except WorkflowError as exc:
+            return workflow_error_response(exc)
+        except rzp.GatewayError as exc:
+            return _gateway_error_response(exc)
+        return _order_result(request, order)
 
 
 class NotificationListView(APIView):

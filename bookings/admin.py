@@ -1,5 +1,7 @@
 from django.contrib import admin
-from .models import Booking, BookingItem, BookingStatusLog, Payment, Notification
+from django.contrib import messages
+
+from .models import Booking, BookingItem, BookingStatusLog, Payment, Notification, GatewayOrder, PaymentWebhookEvent
 
 
 class BookingItemInline(admin.TabularInline):
@@ -21,6 +23,8 @@ class PaymentInline(admin.TabularInline):
         'receipt_number',
         'offline_payment_reference',
         'recorded_by_partner',
+        'gateway',
+        'failure_reason',
         'created_at',
     )
 
@@ -93,9 +97,50 @@ class PaymentAdmin(admin.ModelAdmin):
         'recorded_by_partner',
         'created_at',
     )
-    list_filter = ('payment_type', 'payment_mode', 'status', 'recorded_by_partner', 'created_at')
-    search_fields = ('payment_id', 'booking__booking_id', 'receipt_number', 'gateway_transaction_id')
+    list_filter = ('payment_type', 'payment_mode', 'status', 'gateway', 'recorded_by_partner', 'created_at')
+    search_fields = ('payment_id', 'booking__booking_id', 'receipt_number', 'gateway_transaction_id', 'gateway_order__order_id')
+    raw_id_fields = ('booking', 'gateway_order', 'refund_of')
     ordering = ('-created_at',)
+    actions = ['retry_gateway_refund']
+
+    @admin.action(description='Retry failed / pending gateway refunds')
+    def retry_gateway_refund(self, request, queryset):
+        from .payments import issue_gateway_refund
+        done = 0
+        for refund in queryset.filter(payment_type='REFUND', status__in=('FAILED', 'INITIATED')).exclude(gateway=''):
+            if issue_gateway_refund(refund.pk, retry=True).status != 'FAILED':
+                done += 1
+        messages.info(request, f"{done} refund(s) sent to the gateway.")
+
+
+@admin.register(GatewayOrder)
+class GatewayOrderAdmin(admin.ModelAdmin):
+    list_display = ('order_id', 'purpose', 'booking', 'group_ref', 'amount', 'status', 'payment_method', 'gateway_payment_id', 'attempts', 'created_at')
+    list_filter = ('status', 'purpose', 'payment_method', 'created_at')
+    search_fields = ('order_id', 'gateway_payment_id', 'refund_id', 'booking__booking_id', 'group_ref', 'user__phone_number')
+    readonly_fields = [f.name for f in GatewayOrder._meta.fields]
+    ordering = ('-created_at',)
+    actions = ['reconcile']
+
+    def has_add_permission(self, request):
+        return False
+
+    @admin.action(description='Reconcile with Razorpay (settle captured payments)')
+    def reconcile(self, request, queryset):
+        from .payments import reconcile_order
+        settled = sum(1 for o in queryset.filter(status=GatewayOrder.CREATED) if reconcile_order(o).status != GatewayOrder.CREATED)
+        messages.info(request, f"{settled} order(s) settled.")
+
+
+@admin.register(PaymentWebhookEvent)
+class PaymentWebhookEventAdmin(admin.ModelAdmin):
+    list_display = ('event_id', 'event', 'processed_at', 'error', 'received_at')
+    list_filter = ('event', 'received_at')
+    search_fields = ('event_id',)
+    readonly_fields = [f.name for f in PaymentWebhookEvent._meta.fields]
+
+    def has_add_permission(self, request):
+        return False
 
 
 @admin.register(Notification)

@@ -767,7 +767,23 @@ def _claim_seats(slot_id, seats, full_message):
     slot.save(update_fields=['booked_count'])
 
 
-def _apply_advance(locked, payment_mode, gateway_transaction_id, metadata=None):
+def _gateway_fields(gateway_order):
+    """Payment-row columns linking it to the online gateway order that paid for it."""
+    if gateway_order is None:
+        return {}
+    return {'gateway': gateway_order.gateway, 'gateway_order': gateway_order}
+
+
+def _check_expected(actual, expected):
+    """Gateway settlement guard: the captured amount must equal what is owed right now (checked under lock)."""
+    if expected is not None and Decimal(str(actual)) != Decimal(str(expected)):
+        raise WorkflowError(
+            f"The amount due changed while you were paying (₹{expected} paid, ₹{actual} due).",
+            code='amount_mismatch', http_status=409,
+        )
+
+
+def _apply_advance(locked, payment_mode, gateway_transaction_id, metadata=None, gateway_order=None):
     """Record the 30% advance on an already-locked, seated booking (no notifications)."""
     advance_due = locked.advance_amount_due
     payment = Payment.objects.create(
@@ -778,6 +794,7 @@ def _apply_advance(locked, payment_mode, gateway_transaction_id, metadata=None):
         payment_mode=payment_mode,
         status='SUCCESS',
         gateway_transaction_id=gateway_transaction_id or f"TXN-{uuid.uuid4().hex[:8].upper()}",
+        **_gateway_fields(gateway_order),
     )
     locked.advance_amount_paid = advance_due
     locked.booking_status = wf.AWAITING_PARTNER_CONFIRMATION
@@ -802,21 +819,24 @@ def _apply_pay_later(locked, user, metadata=None):
 
 
 @transaction.atomic
-def process_advance_payment(booking: Booking, payment_mode='ONLINE', gateway_transaction_id=None):
+def process_advance_payment(booking: Booking, payment_mode='ONLINE', gateway_transaction_id=None,
+                            gateway_order=None, expected_amount=None):
     """
     30% advance → AWAITING_PARTNER_CONFIRMATION. The slot seat is claimed here
     under a row lock, so two patients cannot pay into the last seat.
+    `gateway_order` / `expected_amount` are set when settling a real online payment.
     """
     locked = _lock(booking)
     if locked.booking_status != wf.AWAITING_ADVANCE_PAYMENT:
         return None, f"Booking cannot accept advance payment in current status: {locked.booking_status}."
 
     try:
+        _check_expected(locked.advance_amount_due, expected_amount)
         _claim_seats(locked.slot_id, 1, "This time slot filled up before your payment completed. Please choose another slot.")
     except WorkflowError as exc:
         return None, exc.message
 
-    payment = _apply_advance(locked, payment_mode, gateway_transaction_id)
+    payment = _apply_advance(locked, payment_mode, gateway_transaction_id, gateway_order=gateway_order)
     advance_due = payment.amount
     _sync(booking, locked)
 
@@ -851,21 +871,51 @@ def partner_accept_booking(booking: Booking, partner_user):
 
 
 def _refund_advance(locked, note):
-    """Refund everything actually paid (advance, plus any balance / full payment already collected)."""
+    """
+    Refund everything actually paid (advance, plus any balance / full payment already collected).
+
+    Money taken through the online gateway is refunded through the gateway: one REFUND
+    row per original payment (a household advance is a partial refund of the shared
+    gateway payment), created INITIATED and sent to Razorpay once this transaction
+    commits. Anything else (simulated / recorded offline) keeps a single ledger entry.
+    """
     paid = locked.amount_paid
-    if paid > Decimal('0.00') and not locked.payments.filter(payment_type='REFUND').exists():
+    if paid <= Decimal('0.00') or locked.payments.filter(payment_type='REFUND').exists():
+        return False
+
+    gateway_paid = [
+        p for p in locked.payments.filter(status='SUCCESS').exclude(payment_type='REFUND')
+        if p.gateway and p.gateway_transaction_id
+    ]
+    for source in gateway_paid:
+        refund = Payment.objects.create(
+            payment_id=_ref('REF'),
+            booking=locked,
+            payment_type='REFUND',
+            amount=source.amount,
+            payment_mode=source.payment_mode,
+            status='INITIATED',
+            gateway=source.gateway,
+            gateway_order=source.gateway_order,
+            refund_of=source,
+            failure_reason='',
+        )
+        from .payments import issue_gateway_refund  # local import: payments depends on services
+        transaction.on_commit(lambda pk=refund.pk: issue_gateway_refund(pk))
+
+    remainder = paid - sum((p.amount for p in gateway_paid), Decimal('0.00'))
+    if remainder > Decimal('0.00'):
         Payment.objects.create(
             payment_id=_ref('REF'),
             booking=locked,
             payment_type='REFUND',
-            amount=paid,
+            amount=remainder,
             payment_mode='ONLINE',
             status='SUCCESS',
             gateway_transaction_id=f"REFUND-TXN-{uuid.uuid4().hex[:8].upper()}",
         )
-        locked.payment_status = 'REFUNDED'
-        return True
-    return False
+    locked.payment_status = 'REFUNDED'
+    return True
 
 
 @transaction.atomic
@@ -1043,7 +1093,8 @@ def _when(b):
 
 
 @transaction.atomic
-def pay_group_advance(user, group_ref, payment_mode='ONLINE', gateway_transaction_id=None):
+def pay_group_advance(user, group_ref, payment_mode='ONLINE', gateway_transaction_id=None,
+                      gateway_order=None, expected_amount=None, expected_booking_ids=None):
     """
     One checkout for the whole household: every pending booking gets its own 30%
     advance ledger entry, all under ONE gateway transaction, and all seats are
@@ -1051,10 +1102,13 @@ def pay_group_advance(user, group_ref, payment_mode='ONLINE', gateway_transactio
     """
     rows = _lock_group(user, group_ref)
     pending = _awaiting_payment(rows)
+    if expected_booking_ids is not None and sorted(b.pk for b in pending) != sorted(expected_booking_ids):
+        raise WorkflowError("This order changed while you were paying.", code='order_changed', http_status=409)
+    _check_expected(sum((b.advance_amount_due for b in pending), Decimal('0.00')), expected_amount)
     _claim_group_seats(pending)
 
     txn = gateway_transaction_id or f"TXN-{uuid.uuid4().hex[:8].upper()}"
-    payments = [_apply_advance(b, payment_mode, txn, {'group_ref': group_ref}) for b in pending]
+    payments = [_apply_advance(b, payment_mode, txn, {'group_ref': group_ref}, gateway_order=gateway_order) for b in pending]
     total = sum((p.amount for p in payments), Decimal('0.00'))
     lead, names = pending[0], join_names([b.patient_name for b in pending])
 
@@ -1324,7 +1378,8 @@ def payable_statuses(booking):
 
 
 @transaction.atomic
-def process_balance_payment(booking: Booking, payment_mode='ONLINE', gateway_transaction_id=None, offline_reference=None, recorded_by_partner=False):
+def process_balance_payment(booking: Booking, payment_mode='ONLINE', gateway_transaction_id=None, offline_reference=None,
+                            recorded_by_partner=False, gateway_order=None, expected_amount=None):
     """
     Settle everything still owed — online by the patient, or recorded offline
     (cash / UPI / card) by the partner.
@@ -1344,6 +1399,10 @@ def process_balance_payment(booking: Booking, payment_mode='ONLINE', gateway_tra
     due = locked.amount_outstanding
     if due <= Decimal('0.00'):
         return None, "No outstanding amount for this booking."
+    try:
+        _check_expected(due, expected_amount)
+    except WorkflowError as exc:
+        return None, exc.message
 
     is_full = locked.advance_amount_paid <= Decimal('0.00')
     payment = Payment.objects.create(
@@ -1356,6 +1415,7 @@ def process_balance_payment(booking: Booking, payment_mode='ONLINE', gateway_tra
         gateway_transaction_id=gateway_transaction_id or f"TXN-{uuid.uuid4().hex[:8].upper()}",
         offline_payment_reference=offline_reference or "",
         recorded_by_partner=recorded_by_partner,
+        **_gateway_fields(gateway_order),
     )
 
     # Keep the 30/70 ledger meaningful for reporting even when paid in one go.

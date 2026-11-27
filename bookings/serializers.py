@@ -503,3 +503,31 @@ class NotificationSerializer(serializers.ModelSerializer):
 
     booking_ref = serializers.CharField(source='booking.booking_id', read_only=True, default=None)
 
+
+
+class GatewayOrderCreateSerializer(serializers.Serializer):
+    """What the patient wants to pay for. The amount is never accepted from the client."""
+    PURPOSES = ('ADVANCE', 'BALANCE', 'GROUP_ADVANCE')
+    purpose = serializers.CharField()
+    booking_id = serializers.CharField(required=False, allow_blank=True)
+    group_ref = serializers.CharField(required=False, allow_blank=True)
+
+    def validate_purpose(self, value):
+        value = str(value).strip().upper()
+        if value not in self.PURPOSES:
+            raise serializers.ValidationError(f'Choose from: {", ".join(self.PURPOSES)}.')
+        return value
+
+    def validate(self, attrs):
+        if attrs['purpose'] == 'GROUP_ADVANCE':
+            if not attrs.get('group_ref'):
+                raise serializers.ValidationError({'group_ref': 'Required for a household order.'})
+        elif not attrs.get('booking_id'):
+            raise serializers.ValidationError({'booking_id': 'Required.'})
+        return attrs
+
+
+class GatewayPaymentVerifySerializer(serializers.Serializer):
+    razorpay_order_id = serializers.CharField(max_length=64)
+    razorpay_payment_id = serializers.CharField(max_length=64)
+    razorpay_signature = serializers.CharField(max_length=256)

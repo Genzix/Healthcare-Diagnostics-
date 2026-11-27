@@ -324,7 +324,19 @@ class Payment(models.Model):
         default=False,
         help_text="Designates if this was recorded by the diagnostic partner as approved offline collection"
     )
+    # Online gateway linkage. For a gateway-paid row `gateway_transaction_id` is the
+    # Razorpay payment id (pay_…); for a gateway refund it becomes the refund id (rfnd_…).
+    gateway = models.CharField(max_length=20, blank=True, default='', db_index=True)
+    gateway_order = models.ForeignKey(
+        'GatewayOrder', on_delete=models.PROTECT, null=True, blank=True, related_name='payments',
+    )
+    refund_of = models.ForeignKey(
+        'self', on_delete=models.PROTECT, null=True, blank=True, related_name='refunds',
+        help_text="For a REFUND row: the original payment being refunded.",
+    )
+    failure_reason = models.CharField(max_length=255, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True, null=True)
 
     class Meta:
         verbose_name = 'Payment'
@@ -333,6 +345,84 @@ class Payment(models.Model):
 
     def __str__(self):
         return f"{self.payment_id} | {self.payment_type} | ₹{self.amount} - {self.status}"
+
+
+class GatewayOrder(models.Model):
+    """
+    One Razorpay order = one checkout attempt for an amount the SERVER computed.
+    A household advance is one order covering several bookings (one Payment row each).
+    """
+    PURPOSE_ADVANCE = 'ADVANCE'
+    PURPOSE_BALANCE = 'BALANCE'
+    PURPOSE_GROUP_ADVANCE = 'GROUP_ADVANCE'
+    PURPOSE_CHOICES = (
+        (PURPOSE_ADVANCE, '30% advance (single booking)'),
+        (PURPOSE_BALANCE, 'Outstanding balance / full amount'),
+        (PURPOSE_GROUP_ADVANCE, '30% advance (household order)'),
+    )
+
+    CREATED = 'CREATED'
+    PAID = 'PAID'
+    REFUND_PENDING = 'REFUND_PENDING'
+    REFUNDED = 'REFUNDED'
+    REFUND_FAILED = 'REFUND_FAILED'
+    STATUS_CHOICES = (
+        (CREATED, 'Created · awaiting payment'),
+        (PAID, 'Paid · applied to booking'),
+        (REFUND_PENDING, 'Paid but could not be applied · refund pending'),
+        (REFUNDED, 'Paid but could not be applied · refunded'),
+        (REFUND_FAILED, 'Paid but could not be applied · refund FAILED (needs attention)'),
+    )
+
+    gateway = models.CharField(max_length=20, default='RAZORPAY')
+    order_id = models.CharField(max_length=64, unique=True)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='gateway_orders')
+    purpose = models.CharField(max_length=20, choices=PURPOSE_CHOICES)
+    booking = models.ForeignKey(Booking, on_delete=models.PROTECT, null=True, blank=True, related_name='gateway_orders')
+    group_ref = models.CharField(max_length=30, blank=True, default='', db_index=True)
+    booking_ids = models.JSONField(default=list, blank=True, help_text="Bookings (pk) this order pays for, frozen at creation.")
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    amount_paise = models.PositiveIntegerField()
+    currency = models.CharField(max_length=3, default='INR')
+    receipt = models.CharField(max_length=40)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=CREATED, db_index=True)
+
+    gateway_payment_id = models.CharField(max_length=64, blank=True, default='', db_index=True)
+    payment_method = models.CharField(max_length=30, blank=True)
+    last_error = models.CharField(max_length=255, blank=True)
+    attempts = models.PositiveIntegerField(default=0, help_text="Failed checkout attempts reported by the gateway.")
+    refund_id = models.CharField(max_length=64, blank=True)
+
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    paid_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = 'Gateway Order'
+        verbose_name_plural = 'Gateway Orders'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.order_id} | {self.purpose} | ₹{self.amount} - {self.status}"
+
+
+class PaymentWebhookEvent(models.Model):
+    """Every verified gateway webhook, once (Razorpay retries deliveries) — the audit trail for reconciliation."""
+    gateway = models.CharField(max_length=20, default='RAZORPAY')
+    event_id = models.CharField(max_length=64, unique=True)
+    event = models.CharField(max_length=60, db_index=True)
+    payload = models.JSONField(default=dict)
+    processed_at = models.DateTimeField(null=True, blank=True)
+    error = models.TextField(blank=True)
+    received_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = 'Payment Webhook Event'
+        verbose_name_plural = 'Payment Webhook Events'
+        ordering = ['-received_at']
+
+    def __str__(self):
+        return f"{self.event_id} {self.event}"
 
 
 class Notification(models.Model):

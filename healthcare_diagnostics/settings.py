@@ -260,8 +260,38 @@ GOOGLE_MAPS_LANGUAGE = os.getenv('GOOGLE_MAPS_LANGUAGE', 'en').strip()
 GOOGLE_MAPS_CONNECT_TIMEOUT = float(os.getenv('GOOGLE_MAPS_CONNECT_TIMEOUT', '3'))
 GOOGLE_MAPS_READ_TIMEOUT = float(os.getenv('GOOGLE_MAPS_READ_TIMEOUT', '5'))
 
+# Online payments — Razorpay (bookings/razorpay_gateway.py, bookings/payments.py).
+# Keys live in .env only. KEY_ID is public (sent to the browser); KEY_SECRET and
+# WEBHOOK_SECRET never leave the server. Use rzp_test_… keys until go-live.
+RAZORPAY_KEY_ID = os.getenv('RAZORPAY_KEY_ID', '').strip()
+RAZORPAY_KEY_SECRET = os.getenv('RAZORPAY_KEY_SECRET', '').strip()
+# Dashboard → Webhooks → secret you chose there (not the API key secret).
+RAZORPAY_WEBHOOK_SECRET = os.getenv('RAZORPAY_WEBHOOK_SECRET', '').strip()
+RAZORPAY_API_BASE = os.getenv('RAZORPAY_API_BASE', 'https://api.razorpay.com/v1').strip()
+RAZORPAY_CONNECT_TIMEOUT = float(os.getenv('RAZORPAY_CONNECT_TIMEOUT', '4'))
+RAZORPAY_READ_TIMEOUT = float(os.getenv('RAZORPAY_READ_TIMEOUT', '15'))
+# 'razorpay' → real checkout (the legacy "mark as paid" endpoints are locked).
+# 'simulated' → local demo without a gateway. Defaults to razorpay when keys are set.
+PAYMENT_GATEWAY = (os.getenv('PAYMENT_GATEWAY', '').strip().lower()
+                   or ('razorpay' if RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET else 'simulated'))
+PAYMENT_BRAND_NAME = os.getenv('PAYMENT_BRAND_NAME', '1MinDoc').strip()
+PAYMENT_THEME_COLOR = os.getenv('PAYMENT_THEME_COLOR', '#0F766E').strip()
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'handlers': {'console': {'class': 'logging.StreamHandler'}},
+    'loggers': {
+        'bookings': {'handlers': ['console'], 'level': os.getenv('BOOKINGS_LOG_LEVEL', 'INFO')},
+    },
+}
+
 # The test-suite must never hit the real gateway.
 if len(sys.argv) > 1 and sys.argv[1] == 'test':
     SMS_PROVIDER = 'console'
     GOOGLE_MAPS_API_KEY = ''
+    RAZORPAY_KEY_ID = RAZORPAY_KEY_SECRET = RAZORPAY_WEBHOOK_SECRET = ''
+    RAZORPAY_API_BASE = 'https://razorpay.invalid/v1'
+    PAYMENT_GATEWAY = 'simulated'
+    LOGGING['loggers']['bookings']['level'] = 'CRITICAL'
 
