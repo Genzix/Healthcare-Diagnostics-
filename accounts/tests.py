@@ -1202,3 +1202,32 @@ class MinorGuardianProfileTests(TestCase):
         res = self.client.patch('/api/profile/', {'date_of_birth': future}, format='json')
         self.assertEqual(res.status_code, 400)
         self.assertIn('date_of_birth', res.data['errors'])
+
+
+class FamilyMemberQuickEditTests(TestCase):
+    """BUG-019/025: the booking flow edits a patient's name / DOB / gender with a PATCH."""
+
+    def setUp(self):
+        from .models import FamilyMember
+        self.user = User.objects.create_user(phone_number='+919876500005', is_phone_verified=True)
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+        self.member = FamilyMember.objects.create(
+            user=self.user, name='Ravi', relationship='SPOUSE', gender='MALE',
+            date_of_birth='1990-01-01', contact_number='+919876543299', is_phone_verified=True,
+        )
+
+    def test_patch_name_dob_gender_keeps_verified_phone(self):
+        res = self.client.patch(f'/api/family-members/{self.member.id}/',
+                                {'name': 'Ravi Kumar', 'date_of_birth': '1991-02-03', 'gender': 'MALE'}, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.member.refresh_from_db()
+        self.assertEqual((self.member.name, str(self.member.date_of_birth)), ('Ravi Kumar', '1991-02-03'))
+        self.assertEqual(self.member.contact_number, '+919876543299')
+        self.assertTrue(self.member.is_phone_verified)
+
+    def test_other_users_member_is_not_editable(self):
+        other = User.objects.create_user(phone_number='+919876500006', is_phone_verified=True)
+        c = APIClient(); c.force_authenticate(other)
+        res = c.patch(f'/api/family-members/{self.member.id}/', {'name': 'Hacked'}, format='json')
+        self.assertIn(res.status_code, (403, 404))

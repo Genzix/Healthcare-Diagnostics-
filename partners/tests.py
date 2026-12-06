@@ -105,3 +105,52 @@ class PartnerSlotManagementTests(TestCase):
         )
         slot = PartnerSlot.objects.create(partner=other, date=self.day, start_time=time(9), end_time=time(10))
         self.assertEqual(self.client.delete(f'{self.URL}{slot.id}/').status_code, 404)
+
+
+class PartnerCitySearchTests(TestCase):
+    """BUG-020/021/022/023/029: centre search by city."""
+
+    def make(self, name, city, home=True, status_='ACTIVE'):
+        n = DiagnosticPartner.objects.count() + 1
+        return DiagnosticPartner.objects.create(
+            centre_name=name, license_number=f'LIC-CITY-{n}', contact_person='Ops',
+            contact_phone=f'+91980000{n:04d}', contact_email=f'c{n}@lab.com', address_line='Street',
+            city=city, state='Telangana', pincode='500081', status=status_, offers_home_collection=home,
+        )
+
+    def setUp(self):
+        self.client = APIClient()
+        self.hyd = self.make('Hyd Lab', 'Hyderabad')
+        self.sec = self.make('Sec Lab', '  secunderabad ', home=False)
+        self.blr = self.make('Blr Lab', 'Bengaluru')
+        self.make('Pending Lab', 'Hyderabad', status_='PENDING')
+
+    def names(self, **params):
+        res = self.client.get('/api/partners/', params)
+        self.assertEqual(res.status_code, 200)
+        return sorted(p['centre_name'] for p in res.data['partners'])
+
+    def test_city_is_trimmed_case_insensitive_and_alias_aware(self):
+        self.assertEqual(self.names(city='  hyderabad  '), ['Hyd Lab', 'Sec Lab'])
+        self.assertEqual(self.names(city='HYDERABAD'), ['Hyd Lab', 'Sec Lab'])
+        self.assertEqual(self.names(city='bangalore'), ['Blr Lab'])
+        self.assertEqual(self.names(city='Bengaluru.'), ['Blr Lab'])
+
+    def test_unsupported_city_returns_empty_list_not_error(self):
+        res = self.client.get('/api/partners/', {'city': 'Atlantis'})
+        self.assertEqual((res.status_code, res.data['count'], res.data['partners']), (200, 0, []))
+
+    def test_stored_city_is_tidied(self):
+        self.sec.refresh_from_db()
+        self.assertEqual(self.sec.city, 'secunderabad')
+
+    def test_cities_endpoint_merges_spellings_and_filters_home(self):
+        res = self.client.get('/api/partners/cities/')
+        self.assertEqual(res.status_code, 200)
+        by_key = {c['key']: c for c in res.data['cities']}
+        self.assertEqual(set(by_key), {'hyderabad', 'bengaluru'})
+        self.assertEqual((by_key['hyderabad']['centres'], by_key['hyderabad']['home_collection']), (2, 1))
+        self.blr.offers_home_collection = False
+        self.blr.save()
+        res = self.client.get('/api/partners/cities/', {'home_collection': 'true'})
+        self.assertEqual([c['key'] for c in res.data['cities']], ['hyderabad'])

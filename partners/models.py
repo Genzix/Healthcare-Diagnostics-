@@ -56,6 +56,12 @@ class DiagnosticPartner(models.Model):
     def __str__(self):
         return f"{self.centre_name} ({self.city}) - {self.status}"
 
+    def save(self, *args, **kwargs):
+        # Stray spaces in the stored city made centres invisible to the patient search.
+        from .cities import tidy_city
+        self.city = tidy_city(self.city)
+        super().save(*args, **kwargs)
+
     def is_serviceable(self, pincode):
         """Checks whether the partner services the provided pincode for home collection."""
         if not self.offers_home_collection:

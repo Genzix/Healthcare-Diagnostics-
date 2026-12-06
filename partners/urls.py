@@ -1,6 +1,7 @@
 from django.urls import path
 from .views import (
     PartnerListView,
+    PartnerCityListView,
     PartnerDetailView,
     PartnerSlotListView,
     CheckServiceabilityView,
@@ -23,6 +24,7 @@ app_name = 'partners'
 urlpatterns = [
     # Public Client Endpoints
     path('api/partners/', PartnerListView.as_view(), name='api_partners_list'),
+    path('api/partners/cities/', PartnerCityListView.as_view(), name='api_partner_cities'),
     path('api/partners/<int:pk>/', PartnerDetailView.as_view(), name='api_partner_detail'),
     path('api/partners/<int:pk>/slots/', PartnerSlotListView.as_view(), name='api_partner_slots'),
     path('api/partners/check-serviceability/', CheckServiceabilityView.as_view(), name='api_check_serviceability'),

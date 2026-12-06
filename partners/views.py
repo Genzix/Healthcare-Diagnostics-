@@ -5,6 +5,8 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from django.utils import timezone
 from django.db.models import Q
 
+from .cities import city_key, filter_by_city, tidy_city
+
 from .models import (
     DiagnosticPartner,
     PartnerServiceArea,
@@ -42,11 +44,12 @@ class PartnerListView(APIView):
     def get(self, request, *args, **kwargs):
         queryset = DiagnosticPartner.objects.filter(status='ACTIVE')
 
-        city = request.query_params.get('city')
+        # Trimmed, case / space-insensitive, alias-aware ("  bangalore " finds Bengaluru centres).
+        city = tidy_city(request.query_params.get('city'))
         if city:
-            queryset = queryset.filter(city__iexact=city)
+            queryset = filter_by_city(queryset, city)
 
-        pincode = request.query_params.get('pincode')
+        pincode = (request.query_params.get('pincode') or '').strip()
         if pincode:
             queryset = queryset.filter(
                 Q(pincode=pincode) | Q(service_areas__pincode=pincode, service_areas__is_active=True)
@@ -56,7 +59,7 @@ class PartnerListView(APIView):
         if home_collection is not None:
             queryset = queryset.filter(offers_home_collection=home_collection.lower() in ['true', '1'])
 
-        search = request.query_params.get('search')
+        search = (request.query_params.get('search') or '').strip()
         if search:
             queryset = queryset.filter(
                 Q(centre_name__icontains=search) |
@@ -68,7 +71,8 @@ class PartnerListView(APIView):
         return Response(
             {
                 "success": True,
-                "count": queryset.count(),
+                "count": len(serializer.data),
+                "city": city or None,
                 "partners": serializer.data,
             },
             status=status.HTTP_200_OK
@@ -77,6 +81,46 @@ class PartnerListView(APIView):
     def post(self, request, *args, **kwargs):
         view = AdminPartnerListCreateView()
         return view.post(request, *args, **kwargs)
+
+
+class PartnerCityListView(APIView):
+    """
+    API endpoint: cities that currently have active diagnostic centres.
+
+    GET /api/partners/cities/?home_collection=true
+      → {"cities": [{"city": "Hyderabad", "centres": 3, "home_collection": 2}, ...]}
+
+    Lets the booking flow suggest valid cities and say "no centres in X yet"
+    before the patient reaches the schedule step. Spellings that differ only in
+    case, spacing or a known alias are merged under the most common spelling.
+    """
+    permission_classes = [AllowAny]
+
+    def get(self, request, *args, **kwargs):
+        home_only = (request.query_params.get('home_collection') or '').lower() in ('true', '1')
+        rows = DiagnosticPartner.objects.filter(status='ACTIVE').values_list('city', 'offers_home_collection')
+        groups = {}
+        for raw_city, home in rows:
+            key = city_key(raw_city)
+            if not key:
+                continue
+            g = groups.setdefault(key, {'names': {}, 'centres': 0, 'home_collection': 0})
+            name = tidy_city(raw_city).title()
+            g['names'][name] = g['names'].get(name, 0) + 1
+            g['centres'] += 1
+            g['home_collection'] += 1 if home else 0
+        cities = [
+            {
+                'city': max(g['names'].items(), key=lambda kv: (kv[1], kv[0]))[0],
+                'key': key,
+                'centres': g['centres'],
+                'home_collection': g['home_collection'],
+            }
+            for key, g in groups.items()
+            if not home_only or g['home_collection']
+        ]
+        cities.sort(key=lambda c: (-c['centres'], c['city']))
+        return Response({"success": True, "count": len(cities), "cities": cities}, status=status.HTTP_200_OK)
 
 
 class PartnerDetailView(APIView):
