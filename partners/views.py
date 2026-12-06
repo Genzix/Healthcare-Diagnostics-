@@ -8,6 +8,7 @@ import re
 from django.db.models import Q
 
 from .cities import city_key, filter_by_city, tidy_city
+from .models import business_today
 
 from .models import (
     DiagnosticPartner,
@@ -171,10 +172,13 @@ class PartnerSlotListView(APIView):
     def get(self, request, pk, *args, **kwargs):
         partner_id = pk
         date_str = request.query_params.get('date')
-        if date_str:
-            target_date = date_str
-        else:
-            target_date = timezone.now().date()
+        import datetime as _dt
+        try:
+            target_date = _dt.date.fromisoformat(date_str) if date_str else business_today()
+        except ValueError:
+            return Response({"success": False, "message": "date must be YYYY-MM-DD."}, status=status.HTTP_400_BAD_REQUEST)
+        if target_date < business_today():
+            return Response({"success": True, "partner_id": partner_id, "date": str(target_date), "count": 0, "slots": []})
 
         queryset = PartnerSlot.objects.filter(
             partner_id=partner_id,
@@ -186,7 +190,7 @@ class PartnerSlotListView(APIView):
         if service_mode:
             queryset = queryset.filter(Q(service_mode=service_mode) | Q(service_mode='ALL'))
 
-        # Only slots that have available capacity
+        # Only slots with free seats that haven't started (today's earlier slots drop off as the day goes on).
         available_slots = [slot for slot in queryset if slot.is_available]
         serializer = PartnerSlotSerializer(available_slots, many=True)
 

@@ -599,6 +599,20 @@ def get_or_create_profile(user):
     return profile
 
 
+# A double-tap on Save (or a retried request) must not log the same reading twice.
+DUPLICATE_READING_WINDOW = timedelta(seconds=15)
+
+
+def log_metric(user, category, metric_name, metric_value, notes='', secondary_value=None):
+    """Append to the health history unless the identical reading was logged moments ago."""
+    fields = dict(user=user, category=category, metric_name=metric_name, metric_value=metric_value,
+                  secondary_value=secondary_value, notes=notes or '')
+    recent = HealthMetricHistory.objects.filter(
+        recorded_at__gte=timezone.now() - DUPLICATE_READING_WINDOW, **fields,
+    ).first()
+    return recent or HealthMetricHistory.objects.create(**fields)
+
+
 def serialize_health_card(profile, request=None):
     user = profile.user
     full_name = user.get_full_name() or user.phone_number
@@ -767,22 +781,22 @@ class HealthCardBodyMetricsView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, *args, **kwargs):
-        serializer = BodyMetricsInputSerializer(data=request.data)
+        profile = get_or_create_profile(request.user)
+        serializer = BodyMetricsInputSerializer(data=request.data, context={'user': request.user, 'profile': profile})
         if not serializer.is_valid():
             return Response({"success": False, "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
 
-        profile = get_or_create_profile(request.user)
         ht = serializer.validated_data.get('height_cm')
         wt = serializer.validated_data.get('weight_kg')
 
         if ht is not None:
             profile.height_cm = ht
-            HealthMetricHistory.objects.create(
+            log_metric(
                 user=request.user, category='BODY', metric_name='height_cm', metric_value=ht
             )
         if wt is not None:
             profile.weight_kg = wt
-            HealthMetricHistory.objects.create(
+            log_metric(
                 user=request.user, category='BODY', metric_name='weight_kg', metric_value=wt
             )
 
@@ -790,7 +804,7 @@ class HealthCardBodyMetricsView(APIView):
 
         # Log BMI if both exist
         if profile.bmi:
-            HealthMetricHistory.objects.create(
+            log_metric(
                 user=request.user, category='BODY', metric_name='bmi', metric_value=profile.bmi
             )
 
@@ -826,26 +840,26 @@ class HealthCardVitalsView(APIView):
         if d.get('bp_systolic') is not None and d.get('bp_diastolic') is not None:
             profile.bp_systolic = d['bp_systolic']
             profile.bp_diastolic = d['bp_diastolic']
-            HealthMetricHistory.objects.create(
+            log_metric(
                 user=request.user, category='VITALS', metric_name='bp',
                 metric_value=d['bp_systolic'], secondary_value=d['bp_diastolic']
             )
 
         if d.get('heart_rate') is not None:
             profile.heart_rate = d['heart_rate']
-            HealthMetricHistory.objects.create(
+            log_metric(
                 user=request.user, category='VITALS', metric_name='heart_rate', metric_value=d['heart_rate']
             )
 
         if d.get('spo2') is not None:
             profile.spo2 = d['spo2']
-            HealthMetricHistory.objects.create(
+            log_metric(
                 user=request.user, category='VITALS', metric_name='spo2', metric_value=d['spo2']
             )
 
         if d.get('temperature_f') is not None:
             profile.temperature_f = d['temperature_f']
-            HealthMetricHistory.objects.create(
+            log_metric(
                 user=request.user, category='VITALS', metric_name='temperature_f', metric_value=d['temperature_f']
             )
 
@@ -881,12 +895,12 @@ class HealthCardActivityView(APIView):
 
         if steps is not None:
             profile.daily_steps = steps
-            HealthMetricHistory.objects.create(
+            log_metric(
                 user=request.user, category='ACTIVITY', metric_name='steps', metric_value=steps
             )
         if water is not None:
             profile.daily_water_ml = water
-            HealthMetricHistory.objects.create(
+            log_metric(
                 user=request.user, category='ACTIVITY', metric_name='water_ml', metric_value=water
             )
 
@@ -921,7 +935,7 @@ class HealthCardSleepView(APIView):
         profile.sleep_quality = quality
         profile.save()
 
-        HealthMetricHistory.objects.create(
+        log_metric(
             user=request.user, category='SLEEP', metric_name='sleep_hours',
             metric_value=hours, notes=quality
         )

@@ -571,6 +571,10 @@ def _resolve_slot(partner, slot_id, seats=1):
     slot = PartnerSlot.objects.select_for_update().filter(pk=slot_id, partner=partner, is_active=True).first() if slot_id else None
     if not slot:
         raise WorkflowError("Valid time slot not found for this partner.", code='slot_not_found')
+    if slot.has_started:
+        # The list hides these, but a page left open (or a resumed draft) can still send one.
+        raise WorkflowError("This time slot has already started or is too close to book. Please pick a later slot.",
+                            code='slot_past', http_status=409)
     free = slot.max_capacity - slot.booked_count
     if free < 1:
         raise WorkflowError("Selected time slot is already fully booked. Please select another slot.", code='slot_full', http_status=409)

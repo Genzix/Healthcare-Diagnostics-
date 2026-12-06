@@ -8,6 +8,7 @@ from .views import (
     BookingCancelView,
     NotificationListView,
     NotificationMarkReadView,
+    NotificationMarkAllReadView,
     PartnerBookingsListView,
     PartnerAcceptBookingView,
     PartnerRejectBookingView,
@@ -72,6 +73,7 @@ urlpatterns = [
 
     # Notifications
     path('api/notifications/', NotificationListView.as_view(), name='api_notifications_list'),
+    path('api/notifications/mark-all-read/', NotificationMarkAllReadView.as_view(), name='api_notifications_mark_all_read'),
     path('api/notifications/<int:pk>/mark-read/', NotificationMarkReadView.as_view(), name='api_notification_mark_read'),
 
     # Diagnostic Partner Dashboard

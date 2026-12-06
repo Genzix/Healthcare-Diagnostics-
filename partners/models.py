@@ -92,6 +92,32 @@ class PartnerServiceArea(models.Model):
         return f"{self.partner.centre_name} -> {self.pincode} ({self.city})"
 
 
+def business_tz():
+    from zoneinfo import ZoneInfo
+    from django.conf import settings
+    return ZoneInfo(getattr(settings, 'BUSINESS_TIME_ZONE', 'Asia/Kolkata'))
+
+
+def business_today():
+    from django.utils import timezone
+    return timezone.now().astimezone(business_tz()).date()
+
+
+def slot_start(date, start_time):
+    import datetime as _dt
+    if isinstance(date, str):
+        date = _dt.date.fromisoformat(date)
+    return _dt.datetime.combine(date, start_time, tzinfo=business_tz())
+
+
+def booking_cutoff():
+    """Slots starting at or before this instant can no longer be booked."""
+    import datetime as _dt
+    from django.conf import settings
+    from django.utils import timezone
+    return timezone.now() + _dt.timedelta(minutes=getattr(settings, 'BOOKING_LEAD_MINUTES', 30))
+
+
 class PartnerSlot(models.Model):
     SERVICE_MODE_CHOICES = (
         ('ALL', 'All Modes'),
@@ -131,8 +157,18 @@ class PartnerSlot(models.Model):
         return f"{self.partner.centre_name} | {self.date} {self.start_time.strftime('%H:%M')} - {self.end_time.strftime('%H:%M')} ({self.booked_count}/{self.max_capacity})"
 
     @property
+    def starts_at(self):
+        """Aware datetime of the slot start, read in the centre's (business) time zone."""
+        return slot_start(self.date, self.start_time)
+
+    @property
+    def has_started(self):
+        """True once the slot is inside the booking lead time (or already over)."""
+        return self.starts_at <= booking_cutoff()
+
+    @property
     def is_available(self):
-        return self.is_active and (self.booked_count < self.max_capacity)
+        return self.is_active and (self.booked_count < self.max_capacity) and not self.has_started
 
 
 class PartnerTestPricing(models.Model):

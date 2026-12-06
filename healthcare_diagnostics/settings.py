@@ -175,6 +175,12 @@ USE_I18N = True
 
 USE_TZ = True
 
+# Slots are wall-clock times at the centre. Every centre is in India today; keep the DB in UTC
+# and interpret slot dates/times here. BOOKING_LEAD_MINUTES: a slot stops being bookable this
+# long before it starts (time for the partner to accept and the collector to travel).
+BUSINESS_TIME_ZONE = os.getenv('BUSINESS_TIME_ZONE', 'Asia/Kolkata')
+BOOKING_LEAD_MINUTES = int(os.getenv('BOOKING_LEAD_MINUTES', '30'))
+
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 

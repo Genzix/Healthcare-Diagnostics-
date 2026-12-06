@@ -526,13 +526,61 @@ def _range(lo, hi, unit):
     }
 
 
+# Plausible height / weight by age, as (min_age_years, height_cm, weight_kg). Wide on purpose:
+# they catch typos and unit mix-ups (feet, lb, a child's number on an adult), not outliers.
+# Keep in sync with BODY_BOUNDS in the web app (healthCard/personas.js).
+BODY_BOUNDS = (
+    (18, (100, 250), (25, 350)),
+    (13, (110, 215), (20, 200)),
+    (6, (90, 190), (12, 120)),
+    (3, (75, 135), (8, 45)),
+    (1, (60, 110), (6, 22)),
+    (0, (40, 90), (1.5, 15)),
+)
+
+
+def body_bounds(age_years):
+    """(height range, weight range) for an age in whole years; the widest when unknown."""
+    if age_years is None:
+        return (40, 250), (1.5, 350)
+    for min_age, h, w in BODY_BOUNDS:
+        if age_years >= min_age:
+            return h, w
+    return BODY_BOUNDS[-1][1:]
+
+
 class BodyMetricsInputSerializer(serializers.Serializer):
+    """
+    Context: `user` (for age-appropriate bounds) and optionally `profile` (stored height/weight,
+    so a weight-only update is still checked against the saved height).
+    """
     height_cm = serializers.FloatField(required=False, allow_null=True, **_range(40, 250, 'cm'))
-    weight_kg = serializers.FloatField(required=False, allow_null=True, **_range(2, 350, 'kg'))
+    weight_kg = serializers.FloatField(required=False, allow_null=True, **_range(1.5, 350, 'kg'))
 
     def validate(self, attrs):
-        if attrs.get('height_cm') is None and attrs.get('weight_kg') is None:
+        ht, wt = attrs.get('height_cm'), attrs.get('weight_kg')
+        if ht is None and wt is None:
             raise serializers.ValidationError('Enter height or weight.')
+        user = self.context.get('user')
+        age = user.get_age() if user is not None else None
+        (h_lo, h_hi), (w_lo, w_hi) = body_bounds(age)
+        who = f'age {age}' if age else ('a baby under 1' if age == 0 else 'this age')
+        errors = {}
+        if ht is not None and not h_lo <= ht <= h_hi:
+            errors['height_cm'] = f'For {who}, height should be {h_lo}–{h_hi} cm.'
+        if wt is not None and not w_lo <= wt <= w_hi:
+            errors['weight_kg'] = f'For {who}, weight should be {w_lo:g}–{w_hi} kg.'
+        if errors:
+            raise serializers.ValidationError(errors)
+        # Height and weight that are each plausible can still be impossible together (165 kg at 60 cm).
+        profile = self.context.get('profile')
+        h = ht if ht is not None else getattr(profile, 'height_cm', None)
+        w = wt if wt is not None else getattr(profile, 'weight_kg', None)
+        if h and w:
+            bmi = w / ((h / 100) ** 2)
+            if not 8 <= bmi <= 80:
+                field = 'weight_kg' if wt is not None else 'height_cm'
+                raise serializers.ValidationError({field: f'Height {h:g} cm and weight {w:g} kg don’t fit together (BMI {bmi:.0f}). Check both.'})
         return attrs
 
 
@@ -562,6 +610,14 @@ class ActivityInputSerializer(serializers.Serializer):
 class SleepInputSerializer(serializers.Serializer):
     sleep_hours = serializers.FloatField(required=True, **_range(0.5, 24, 'hours'))
     sleep_quality = serializers.ChoiceField(choices=['DEEP', 'GOOD', 'FAIR', 'RESTLESS'], default='GOOD')
+
+    def to_internal_value(self, data):
+        # The app labels RESTLESS as "Poor"; older builds sent POOR. Accept both, any case.
+        if hasattr(data, 'get') and isinstance(data.get('sleep_quality'), str):
+            data = data.copy() if hasattr(data, 'copy') else dict(data)
+            q = data['sleep_quality'].strip().upper()
+            data['sleep_quality'] = 'RESTLESS' if q == 'POOR' else q
+        return super().to_internal_value(data)
 
 
 class ShareCreateSerializer(serializers.Serializer):

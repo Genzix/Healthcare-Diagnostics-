@@ -532,6 +532,15 @@ class NotificationListView(APIView):
         })
 
 
+class NotificationMarkAllReadView(APIView):
+    """POST /api/notifications/mark-all-read/ — one request instead of one per notification."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, *args, **kwargs):
+        updated = Notification.objects.filter(user=request.user, is_read=False).update(is_read=True)
+        return Response({"success": True, "updated": updated, "message": "All notifications marked as read."})
+
+
 class NotificationMarkReadView(APIView):
     permission_classes = [IsAuthenticated]
 

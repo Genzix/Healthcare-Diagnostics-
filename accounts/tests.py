@@ -1316,3 +1316,87 @@ class HealthCardReadingRangeTests(TestCase):
         self.assertEqual(self.post('body-metrics', {}).status_code, 400)
         self.assertEqual(self.post('activity', {'daily_steps': -1}).status_code, 400)
         self.assertEqual(self.post('sleep', {'sleep_hours': 30, 'sleep_quality': 'GOOD'}).status_code, 400)
+
+
+class HealthCardLoggingRulesTests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from accounts.models import ensure_health_card_tables
+        ensure_health_card_tables()
+
+    def make(self, dob, phone):
+        user = User.objects.create_user(phone_number=phone, first_name='Kiran', last_name='Rao',
+                                        gender='MALE', date_of_birth=dob, is_phone_verified=True)
+        client = APIClient()
+        client.force_authenticate(user=user)
+        return user, client
+
+    def test_adult_height_bounds(self):
+        _, c = self.make('1990-01-01', '+919876500011')
+        res = c.post('/api/health-card/body-metrics/', {'height_cm': 40, 'weight_kg': 60}, format='json')
+        self.assertEqual(res.status_code, 400)
+        self.assertIn('height_cm', res.data['errors'])
+        self.assertEqual(c.post('/api/health-card/body-metrics/', {'height_cm': 170, 'weight_kg': 60}, format='json').status_code, 200)
+
+    def test_infant_accepts_small_values(self):
+        from datetime import date, timedelta
+        dob = (date.today() - timedelta(days=90)).isoformat()
+        _, c = self.make(dob, '+919876500012')
+        res = c.post('/api/health-card/body-metrics/', {'height_cm': 58, 'weight_kg': 5.4}, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+
+    def test_impossible_combination_rejected(self):
+        _, c = self.make('1990-01-01', '+919876500013')
+        res = c.post('/api/health-card/body-metrics/', {'height_cm': 100, 'weight_kg': 300}, format='json')
+        self.assertEqual(res.status_code, 400)
+        self.assertIn('weight_kg', res.data['errors'])
+
+    def test_sleep_quality_poor_alias_and_saved(self):
+        _, c = self.make('1990-01-01', '+919876500014')
+        res = c.post('/api/health-card/sleep/', {'sleep_hours': 7.5, 'sleep_quality': 'poor'}, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        card = c.get('/api/health-card/').data
+        sleep = (card.get('health_card') or card.get('data') or card)['sleep_tracking']
+        self.assertEqual((sleep['duration_hours'], sleep['quality']), (7.5, 'RESTLESS'))
+
+    def test_double_submit_logs_once(self):
+        from accounts.models import HealthMetricHistory
+        user, c = self.make('1990-01-01', '+919876500015')
+        for _ in range(2):
+            self.assertEqual(c.post('/api/health-card/sleep/', {'sleep_hours': 8, 'sleep_quality': 'GOOD'}, format='json').status_code, 200)
+        self.assertEqual(HealthMetricHistory.objects.filter(user=user, metric_name='sleep_hours').count(), 1)
+
+    def test_bmi_and_bmr_in_card_after_body_save(self):
+        _, c = self.make('1990-01-01', '+919876500016')
+        c.post('/api/health-card/body-metrics/', {'height_cm': 170, 'weight_kg': 65}, format='json')
+        card = c.get('/api/health-card/').data
+        body = (card.get('health_card') or card.get('data') or card)['body_metrics']
+        self.assertEqual(body['bmi']['value'], 22.5)
+        self.assertTrue(body['bmr']['value'])
+
+
+class SlotTimingTests(TestCase):
+    def test_started_slot_hidden_and_rejected(self):
+        from datetime import datetime, timedelta
+        from partners.models import DiagnosticPartner, PartnerSlot, business_tz
+        from bookings.services import _resolve_slot, WorkflowError
+        owner = User.objects.create_user(phone_number='+919876500020', is_phone_verified=True)
+        partner = DiagnosticPartner.objects.create(user=owner, centre_name='C', license_number='L1', contact_person='x',
+                                                   contact_phone='+919876500020', address_line='a', city='Anakapalli',
+                                                   state='AP', pincode='531001', status='ACTIVE')
+        now = datetime.now(business_tz())
+        soon = (now + timedelta(minutes=10)).replace(second=0, microsecond=0)
+        later = (now + timedelta(hours=3)).replace(second=0, microsecond=0)
+        past = PartnerSlot.objects.create(partner=partner, date=soon.date(), start_time=soon.time(),
+                                          end_time=(soon + timedelta(hours=1)).time(), max_capacity=5)
+        ok = PartnerSlot.objects.create(partner=partner, date=later.date(), start_time=later.time(),
+                                        end_time=(later + timedelta(hours=1)).time(), max_capacity=5)
+        self.assertTrue(past.has_started)
+        self.assertFalse(ok.has_started)
+        with self.assertRaises(Exception) as ctx:
+            _resolve_slot(partner, past.id)
+        self.assertEqual(getattr(ctx.exception, 'code', None), 'slot_past')
+        self.assertEqual(_resolve_slot(partner, ok.id).id, ok.id)
+        res = APIClient().get(f'/api/partners/{partner.id}/slots/?date={soon.date()}')
+        self.assertNotIn(past.id, [s['id'] for s in res.data['slots']])

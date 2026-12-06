@@ -1185,3 +1185,17 @@ class HouseholdOrderTests(TestCase):
         self.assertIsNone(err)
         self.assertEqual(b.group_ref, '')
         self.assertEqual(b.home_collection_fee, Decimal('0.00'))
+
+
+class NotificationEndpointTests(TestCase):
+    def test_mark_all_read_only_touches_own(self):
+        from .models import Notification
+        me = User.objects.create_user(phone_number='+919876500031', is_phone_verified=True)
+        other = User.objects.create_user(phone_number='+919876500032', is_phone_verified=True)
+        for u in (me, me, other):
+            Notification.objects.create(user=u, notification_type='PAYMENT_RESULT', title='t', message='m')
+        c = APIClient(); c.force_authenticate(user=me)
+        res = c.post('/api/notifications/mark-all-read/')
+        self.assertEqual(res.data['updated'], 2)
+        self.assertEqual(c.get('/api/notifications/').data['unread_count'], 0)
+        self.assertEqual(Notification.objects.filter(user=other, is_read=False).count(), 1)
