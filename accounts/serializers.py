@@ -5,11 +5,36 @@ from rest_framework import serializers
 from django.contrib.auth import get_user_model
 from .models import PhoneOTP, FamilyMember, UserAddress, phone_validator
 from .services import normalize_phone_number
+from .names import name_error, tidy_name
 
 User = get_user_model()
 
 
-class SendOTPRequestSerializer(serializers.Serializer):
+class PersonNameMixin:
+    """
+    Validates first_name + last_name together as one full name (min 3 letters, letters
+    only) whenever either is being written, so a partial update can't sneak past.
+    Errors are reported on first_name, which the clients map to their name field.
+    """
+
+    def _check_full_name(self, attrs, instance=None):
+        if 'first_name' not in attrs and 'last_name' not in attrs:
+            return attrs
+        first = tidy_name(attrs.get('first_name', getattr(instance, 'first_name', '')))
+        last = tidy_name(attrs.get('last_name', getattr(instance, 'last_name', '')))
+        if not first and not last and instance is None:
+            return attrs  # optional at this endpoint and not provided
+        error = name_error(f'{first} {last}')
+        if error:
+            raise serializers.ValidationError({'first_name': [error]}, code='invalid_name')
+        if 'first_name' in attrs:
+            attrs['first_name'] = first
+        if 'last_name' in attrs:
+            attrs['last_name'] = last
+        return attrs
+
+
+class SendOTPRequestSerializer(PersonNameMixin, serializers.Serializer):
     """
     Serializer for initiating registration OTP request.
     """
@@ -40,8 +65,11 @@ class SendOTPRequestSerializer(serializers.Serializer):
             )
         return cleaned
 
+    def validate(self, attrs):
+        return self._check_full_name(attrs)
 
-class VerifyOTPRequestSerializer(serializers.Serializer):
+
+class VerifyOTPRequestSerializer(PersonNameMixin, serializers.Serializer):
     """
     Serializer for verifying OTP and creating the user account.
     """
@@ -68,6 +96,9 @@ class VerifyOTPRequestSerializer(serializers.Serializer):
         if not code.isdigit():
             raise serializers.ValidationError("OTP code must consist of digits only.")
         return code
+
+    def validate(self, attrs):
+        return self._check_full_name(attrs)
 
 
 class ResendOTPRequestSerializer(serializers.Serializer):
@@ -196,7 +227,7 @@ class UserSerializer(serializers.ModelSerializer):
         ]
 
 
-class UserProfileUpdateSerializer(serializers.ModelSerializer):
+class UserProfileUpdateSerializer(PersonNameMixin, serializers.ModelSerializer):
     """
     Serializer for editing user profile (Full name, DOB, gender, email, city, address).
 
@@ -234,7 +265,12 @@ class UserProfileUpdateSerializer(serializers.ModelSerializer):
         return value
 
     def validate_guardian_name(self, value):
-        return re.sub(r'\s+', ' ', value or '').strip()
+        name = tidy_name(value)
+        if name:
+            error = name_error(name)
+            if error:
+                raise serializers.ValidationError(error)
+        return name
 
     def validate_guardian_phone(self, value):
         from .family_phone import canonical_phone, is_valid_phone
@@ -245,6 +281,7 @@ class UserProfileUpdateSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         inst = self.instance
+        attrs = self._check_full_name(attrs, inst)
         consent = attrs.pop('guardian_consent', None)
         dob = attrs.get('date_of_birth', getattr(inst, 'date_of_birth', None))
         if not User(date_of_birth=dob).is_minor:
@@ -297,6 +334,13 @@ class FamilyMemberSerializer(serializers.ModelSerializer):
     def get_phone_required(self, obj):
         from .family_phone import phone_required_for
         return phone_required_for(obj.relationship, obj.date_of_birth)
+
+    def validate_name(self, value):
+        name = tidy_name(value)
+        error = name_error(name)
+        if error:
+            raise serializers.ValidationError(error)
+        return name
 
     def to_internal_value(self, data):
         # `phone_number` wins over the legacy `contact_number` alias when both are sent.
@@ -417,7 +461,7 @@ class SendOTPLoginSerializer(serializers.Serializer):
         return cleaned
 
 
-class VerifyOTPLoginSerializer(serializers.Serializer):
+class VerifyOTPLoginSerializer(PersonNameMixin, serializers.Serializer):
     """
     Serializer for verifying login OTP.
     """
@@ -435,6 +479,9 @@ class VerifyOTPLoginSerializer(serializers.Serializer):
         if not code.isdigit():
             raise serializers.ValidationError("OTP code must consist of digits only.")
         return code
+
+    def validate(self, attrs):
+        return self._check_full_name(attrs)
 
 
 class PasswordLoginSerializer(serializers.Serializer):
@@ -464,26 +511,56 @@ class HealthProfileBasicSerializer(serializers.ModelSerializer):
         fields = ['blood_group', 'emergency_contact_name', 'emergency_contact_phone']
 
 
+# Physiologically plausible bounds for self-logged readings (screening, not diagnosis).
+# Kept identical to the Log Vitals form (HealthCardModal.jsx → VITAL_RULES).
+def _range(lo, hi, unit):
+    # DRF %-formats these messages with the limit, so a literal "%" (SpO2) must be escaped.
+    msg = f'Must be between {lo} and {hi} {unit}'.strip().replace('%', '%%') + '.'
+    return {
+        'min_value': lo, 'max_value': hi,
+        'error_messages': {
+            'min_value': msg,
+            'max_value': msg,
+            'invalid': 'Enter a number.',
+        },
+    }
+
+
 class BodyMetricsInputSerializer(serializers.Serializer):
-    height_cm = serializers.FloatField(required=False, allow_null=True)
-    weight_kg = serializers.FloatField(required=False, allow_null=True)
+    height_cm = serializers.FloatField(required=False, allow_null=True, **_range(40, 250, 'cm'))
+    weight_kg = serializers.FloatField(required=False, allow_null=True, **_range(2, 350, 'kg'))
+
+    def validate(self, attrs):
+        if attrs.get('height_cm') is None and attrs.get('weight_kg') is None:
+            raise serializers.ValidationError('Enter height or weight.')
+        return attrs
 
 
 class VitalsInputSerializer(serializers.Serializer):
-    bp_systolic = serializers.IntegerField(required=False, allow_null=True)
-    bp_diastolic = serializers.IntegerField(required=False, allow_null=True)
-    heart_rate = serializers.IntegerField(required=False, allow_null=True)
-    spo2 = serializers.IntegerField(required=False, allow_null=True)
-    temperature_f = serializers.FloatField(required=False, allow_null=True)
+    bp_systolic = serializers.IntegerField(required=False, allow_null=True, **_range(60, 260, 'mmHg'))
+    bp_diastolic = serializers.IntegerField(required=False, allow_null=True, **_range(30, 160, 'mmHg'))
+    heart_rate = serializers.IntegerField(required=False, allow_null=True, **_range(25, 250, 'bpm'))
+    spo2 = serializers.IntegerField(required=False, allow_null=True, **_range(50, 100, '%'))
+    temperature_f = serializers.FloatField(required=False, allow_null=True, **_range(90, 110, '°F'))
+
+    def validate(self, attrs):
+        if not any(attrs.get(k) is not None for k in self.fields):
+            raise serializers.ValidationError('Enter at least one reading.')
+        sys_, dia = attrs.get('bp_systolic'), attrs.get('bp_diastolic')
+        if (sys_ is None) != (dia is None):
+            raise serializers.ValidationError({'bp_diastolic' if dia is None else 'bp_systolic': ['Enter both systolic and diastolic.']})
+        if sys_ is not None and dia >= sys_:
+            raise serializers.ValidationError({'bp_diastolic': ['Diastolic must be lower than systolic.']})
+        return attrs
 
 
 class ActivityInputSerializer(serializers.Serializer):
-    daily_steps = serializers.IntegerField(required=False, allow_null=True)
-    daily_water_ml = serializers.IntegerField(required=False, allow_null=True)
+    daily_steps = serializers.IntegerField(required=False, allow_null=True, **_range(0, 100000, 'steps'))
+    daily_water_ml = serializers.IntegerField(required=False, allow_null=True, **_range(0, 10000, 'ml'))
 
 
 class SleepInputSerializer(serializers.Serializer):
-    sleep_hours = serializers.FloatField(required=True)
+    sleep_hours = serializers.FloatField(required=True, **_range(0.5, 24, 'hours'))
     sleep_quality = serializers.ChoiceField(choices=['DEEP', 'GOOD', 'FAIR', 'RESTLESS'], default='GOOD')
 
 

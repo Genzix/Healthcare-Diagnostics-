@@ -3,6 +3,8 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from django.utils import timezone
+import re
+
 from django.db.models import Q
 
 from .cities import city_key, filter_by_city, tidy_city
@@ -46,7 +48,16 @@ class PartnerListView(APIView):
 
         # Trimmed, case / space-insensitive, alias-aware ("  bangalore " finds Bengaluru centres).
         city = tidy_city(request.query_params.get('city'))
-        if city:
+        # Home collection: a lab that covers the patient's pincode qualifies even when it sits
+        # in a neighbouring town (its city label differs), so it's OR-ed with the city match.
+        service_pin = re.sub(r'\D', '', request.query_params.get('service_pincode') or '')[:6]
+        if city and len(service_pin) == 6:
+            in_city = filter_by_city(queryset, city).values('pk')
+            queryset = queryset.filter(
+                Q(pk__in=in_city) | Q(pincode=service_pin)
+                | Q(service_areas__pincode=service_pin, service_areas__is_active=True)
+            ).distinct()
+        elif city:
             queryset = filter_by_city(queryset, city)
 
         pincode = (request.query_params.get('pincode') or '').strip()

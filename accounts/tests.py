@@ -1231,3 +1231,88 @@ class FamilyMemberQuickEditTests(TestCase):
         c = APIClient(); c.force_authenticate(other)
         res = c.patch(f'/api/family-members/{self.member.id}/', {'name': 'Hacked'}, format='json')
         self.assertIn(res.status_code, (403, 404))
+
+
+class PersonNameRuleTests(TestCase):
+    """Full name: letters only (any script), at least 3 letters across first + last name."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.user = User.objects.create_user(
+            phone_number='+919876500002', first_name='Ravi', last_name='Teja',
+            gender='MALE', date_of_birth='1990-01-01', is_phone_verified=True,
+        )
+        self.client.force_authenticate(user=self.user)
+
+    def test_name_helper(self):
+        from accounts.names import name_error
+        self.assertIsNone(name_error('Ravi'))
+        self.assertIsNone(name_error('राम'))            # Devanagari with combining marks
+        self.assertIsNone(name_error("D'Souza"))
+        self.assertIsNone(name_error('Al'.ljust(2) + ' B'))  # "Al B" → 3 letters
+        self.assertEqual(name_error('Al'), 'Name must be at least 3 characters.')
+        self.assertEqual(name_error('A .'), 'Name must be at least 3 characters.')
+        self.assertIsNotNone(name_error('R2D2'))
+        self.assertIsNotNone(name_error('-Ravi'))
+        self.assertIsNotNone(name_error('   '))
+
+    def test_profile_rejects_two_letter_name(self):
+        res = self.client.patch('/api/profile/', {'first_name': 'Al', 'last_name': ''}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('at least 3', str(res.data))
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.first_name, 'Ravi')
+
+    def test_profile_counts_first_and_last_together(self):
+        res = self.client.patch('/api/profile/', {'first_name': 'Al', 'last_name': 'B'}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_200_OK, res.data)
+        self.user.refresh_from_db()
+        self.assertEqual((self.user.first_name, self.user.last_name), ('Al', 'B'))
+
+    def test_profile_accepts_indic_name_and_tidies_spaces(self):
+        res = self.client.patch('/api/profile/', {'first_name': '  राम  ', 'last_name': 'कुमार'}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_200_OK, res.data)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.first_name, 'राम')
+
+    def test_profile_rejects_digits(self):
+        res = self.client.patch('/api/profile/', {'first_name': 'Ravi2'}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_register_send_otp_rejects_short_name(self):
+        res = APIClient().post('/api/register/send-otp/', {'phone_number': '+919999977777', 'first_name': 'Jo', 'role': 'PATIENT'}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('at least 3', str(res.data))
+
+
+class HealthCardReadingRangeTests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from accounts.models import ensure_health_card_tables
+        ensure_health_card_tables()
+
+    def setUp(self):
+        self.client = APIClient()
+        self.user = User.objects.create_user(
+            phone_number='+919876500003', first_name='Sita', last_name='Devi',
+            gender='FEMALE', date_of_birth='1985-03-03', is_phone_verified=True,
+        )
+        self.client.force_authenticate(user=self.user)
+
+    def post(self, path, body):
+        return self.client.post(f'/api/health-card/{path}/', body, format='json')
+
+    def test_vitals_ranges(self):
+        self.assertEqual(self.post('vitals', {'bp_systolic': 120, 'bp_diastolic': 80, 'heart_rate': 72}).status_code, 200)
+        for bad in ({'heart_rate': -5}, {'heart_rate': 900}, {'spo2': 101}, {'temperature_f': 37},
+                    {'bp_systolic': 120}, {'bp_systolic': 80, 'bp_diastolic': 120}, {}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.post('vitals', bad).status_code, 400)
+
+    def test_body_activity_sleep_ranges(self):
+        self.assertEqual(self.post('body-metrics', {'height_cm': 160, 'weight_kg': 55}).status_code, 200)
+        self.assertEqual(self.post('body-metrics', {'height_cm': -160}).status_code, 400)
+        self.assertEqual(self.post('body-metrics', {}).status_code, 400)
+        self.assertEqual(self.post('activity', {'daily_steps': -1}).status_code, 400)
+        self.assertEqual(self.post('sleep', {'sleep_hours': 30, 'sleep_quality': 'GOOD'}).status_code, 400)

@@ -154,3 +154,14 @@ class PartnerCitySearchTests(TestCase):
         self.blr.save()
         res = self.client.get('/api/partners/cities/', {'home_collection': 'true'})
         self.assertEqual([c['key'] for c in res.data['cities']], ['hyderabad'])
+
+    def test_home_collection_includes_labs_serving_the_pincode(self):
+        from partners.models import PartnerServiceArea
+        far = self.make('Anakapalli Lab', 'ANAKAPALLI')
+        PartnerServiceArea.objects.create(partner=far, city='Visakhapatnam', pincode='530017', is_active=True)
+        self.assertEqual(self.names(city='Vizag', home_collection='true', service_pincode='530017'), ['Anakapalli Lab'])
+        # Without the pincode it's a plain city search.
+        self.assertEqual(self.names(city='Vizag', home_collection='true'), [])
+        # Inactive service area doesn't count.
+        PartnerServiceArea.objects.filter(partner=far).update(is_active=False)
+        self.assertEqual(self.names(city='Vizag', home_collection='true', service_pincode='530017'), [])
