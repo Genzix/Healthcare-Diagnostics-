@@ -83,6 +83,10 @@ class UserAdmin(BaseUserAdmin):
                 'pincode',
             )
         }),
+        ('Parent / guardian (patients under 18)', {
+            'classes': ('collapse',),
+            'fields': ('guardian_name', 'guardian_relationship', 'guardian_phone', 'guardian_consent_at'),
+        }),
         ('Verification & Permissions', {
             'fields': (
                 'is_phone_verified',

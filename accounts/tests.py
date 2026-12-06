@@ -1032,8 +1032,9 @@ class OsmAutocompleteFallbackTests(TestCase):
         self.client = APIClient()
         self.client.force_authenticate(self.user)
 
+    @mock.patch('accounts.addresses._photon_suggestions', return_value=[])
     @mock.patch('accounts.addresses.requests.get')
-    def test_osm_suggestions_carry_coordinates(self, get):
+    def test_osm_suggestions_carry_coordinates(self, get, _photon):
         get.return_value.raise_for_status.return_value = None
         get.return_value.json.return_value = [{
             'lat': '17.74', 'lon': '83.33', 'osm_type': 'way', 'osm_id': 42, 'display_name': 'MVP Colony, Visakhapatnam, 530017',
@@ -1056,3 +1057,148 @@ class OsmAutocompleteFallbackTests(TestCase):
             res = self.client.get('/api/addresses/autocomplete/?q=mv')
         self.assertEqual(res.data['results'], [])
         get.assert_not_called()
+
+
+def _osm_response(body):
+    r = mock.Mock()
+    r.raise_for_status.return_value = None
+    r.json.return_value = body
+    return r
+
+
+PHOTON_HITECH = {'type': 'FeatureCollection', 'features': [
+    {'properties': {'osm_type': 'N', 'osm_id': 2528181954, 'osm_key': 'railway', 'osm_value': 'stop',
+                    'name': 'Hitech City', 'street': 'Hitec - Kukatpally Main Road', 'locality': 'Khanmet',
+                    'county': 'Serilingampalle mandal', 'state': 'Telangana', 'postcode': '500081', 'countrycode': 'IN'},
+     'geometry': {'type': 'Point', 'coordinates': [78.3852406, 17.469728]}},
+    # Same stop mapped twice a few metres apart: collapsed.
+    {'properties': {'osm_type': 'N', 'osm_id': 6594683311, 'name': 'Hitech City', 'locality': 'Khanmet',
+                    'postcode': '500081', 'countrycode': 'IN'},
+     'geometry': {'type': 'Point', 'coordinates': [78.3851526, 17.4696885]}},
+    # Outside India: dropped.
+    {'properties': {'osm_type': 'N', 'osm_id': 1, 'name': 'Hitech City', 'countrycode': 'PK'},
+     'geometry': {'type': 'Point', 'coordinates': [74.3, 31.5]}},
+]}
+
+
+class AddressSearchFallbackTests(TestCase):
+    """BUG-002: searching "hitech city" / "gachibowli" must not dead-end in "No matches"."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        cache.set('geo:pin:500081', {'pincode': '500081', 'city': 'Hyderabad', 'district': 'Rangareddy',
+                                     'state': 'Telangana', 'latitude': 17.46, 'longitude': 78.38, 'provider': 'osm'})
+        self.user = User.objects.create_user(phone_number='+919876500003', is_phone_verified=True)
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+
+    @mock.patch('accounts.addresses.requests.get')
+    def test_photon_is_typo_tolerant_first_choice_and_fills_city(self, get):
+        get.return_value = _osm_response(PHOTON_HITECH)
+        res = self.client.get('/api/addresses/autocomplete/?q=hitech city&lat=17.38&lng=78.48')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data['provider'], 'osm')
+        [s] = res.data['results']
+        self.assertEqual((s['place_id'], s['title']), ('osm:node2528181954', 'Hitech City'))
+        self.assertEqual((s['place']['city'], s['place']['pincode'], s['place']['state']), ('Hyderabad', '500081', 'Telangana'))
+        self.assertEqual(s['matches'], [[0, 6], [7, 11]])
+        self.assertIn('photon', get.call_args.args[0])
+        self.assertEqual(get.call_count, 1)  # Nominatim not needed
+
+    @mock.patch('accounts.addresses.requests.get')
+    def test_photon_down_falls_back_to_nominatim(self, get):
+        nominatim = _osm_response([{
+            'lat': '17.44', 'lon': '78.35', 'osm_type': 'node', 'osm_id': 7, 'display_name': 'Gachibowli, Hyderabad, 500032',
+            'address': {'suburb': 'Gachibowli', 'city': 'Hyderabad', 'postcode': '500032', 'country_code': 'in'},
+        }])
+        get.side_effect = lambda url, **kw: (_ for _ in ()).throw(_requests.ConnectionError()) if 'photon' in url else nominatim
+        res = self.client.get('/api/addresses/autocomplete/?q=gachibowli')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual([r['title'] for r in res.data['results']], ['Gachibowli'])
+
+    @mock.patch('accounts.addresses.requests.get', side_effect=_requests.ConnectionError())
+    def test_all_providers_down_is_503_not_empty(self, _get):
+        res = self.client.get('/api/addresses/autocomplete/?q=gachibowli')
+        self.assertEqual(res.status_code, 503)
+
+    @override_settings(GOOGLE_MAPS_API_KEY='test-gmaps-key')
+    @mock.patch('accounts.addresses.requests.get')
+    @mock.patch('accounts.google_maps._http')
+    def test_google_with_no_match_falls_through_to_osm(self, http, get):
+        http.return_value.request.return_value = _gresp({'suggestions': []})
+        get.return_value = _osm_response(PHOTON_HITECH)
+        res = self.client.get('/api/addresses/autocomplete/?q=hitech city')
+        self.assertEqual(res.data['provider'], 'osm')
+        self.assertEqual(len(res.data['results']), 1)
+
+    @mock.patch('accounts.addresses.requests.get')
+    def test_empty_answer_is_only_cached_briefly(self, get):
+        from accounts import addresses
+        get.return_value = _osm_response({'features': []})
+        with mock.patch.object(addresses.cache, 'set', wraps=addresses.cache.set) as cache_set:
+            self.client.get('/api/addresses/autocomplete/?q=zzqx nowhere')
+        ttl = [c.args[2] for c in cache_set.call_args_list if c.args[0].startswith('geo:ac:')]
+        self.assertEqual(ttl, [addresses.SUGGEST_MISS_TTL])
+
+
+class MinorGuardianProfileTests(TestCase):
+    """BUG-008: an under-18 patient can't finish their profile without a parent / guardian."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(phone_number='+919876500004', is_phone_verified=True)
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+        today = timezone.localdate()
+        self.minor_dob = today.replace(year=today.year - 15).isoformat()
+        self.adult_dob = today.replace(year=today.year - 30).isoformat()
+        self.base = {'first_name': 'Asha', 'last_name': 'Rao', 'gender': 'FEMALE'}
+        self.guardian = {
+            'guardian_name': '  Ravi   Rao ', 'guardian_relationship': 'PARENT',
+            'guardian_phone': '98765 43210', 'guardian_consent': True,
+        }
+
+    def test_minor_without_guardian_is_rejected(self):
+        res = self.client.patch('/api/profile/', {**self.base, 'date_of_birth': self.minor_dob}, format='json')
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(
+            set(res.data['errors']),
+            {'guardian_name', 'guardian_relationship', 'guardian_phone', 'guardian_consent'},
+        )
+        self.user.refresh_from_db()
+        self.assertIsNone(self.user.date_of_birth)
+
+    def test_minor_needs_explicit_consent(self):
+        body = {**self.base, 'date_of_birth': self.minor_dob, **self.guardian, 'guardian_consent': False}
+        res = self.client.patch('/api/profile/', body, format='json')
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(list(res.data['errors']), ['guardian_consent'])
+
+    def test_minor_with_guardian_is_saved_normalised(self):
+        res = self.client.patch('/api/profile/', {**self.base, 'date_of_birth': self.minor_dob, **self.guardian}, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        u = res.data['user']
+        self.assertTrue(u['is_minor'])
+        self.assertEqual((u['guardian_name'], u['guardian_phone']), ('Ravi Rao', '+919876543210'))
+        self.assertIsNotNone(u['guardian_consent_at'])
+        # Later partial edits keep working: consent is already on file.
+        res = self.client.patch('/api/profile/', {'email': 'asha@example.com'}, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        # …but can't strip the guardian away.
+        res = self.client.patch('/api/profile/', {'guardian_name': ''}, format='json')
+        self.assertEqual(res.status_code, 400)
+
+    def test_bad_guardian_phone(self):
+        body = {**self.base, 'date_of_birth': self.minor_dob, **self.guardian, 'guardian_phone': '12345'}
+        res = self.client.patch('/api/profile/', body, format='json')
+        self.assertEqual(res.status_code, 400)
+        self.assertIn('guardian_phone', res.data['errors'])
+
+    def test_adult_needs_no_guardian_and_future_dob_rejected(self):
+        res = self.client.patch('/api/profile/', {**self.base, 'date_of_birth': self.adult_dob}, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertFalse(res.data['user']['is_minor'])
+        future = (timezone.localdate() + timedelta(days=2)).isoformat()
+        res = self.client.patch('/api/profile/', {'date_of_birth': future}, format='json')
+        self.assertEqual(res.status_code, 400)
+        self.assertIn('date_of_birth', res.data['errors'])

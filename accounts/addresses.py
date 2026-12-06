@@ -16,8 +16,10 @@ Geocoding
 Server-side proxy so the browser never talks to a geocoder directly: one place to
 cache, rate-limit and swap providers. With GOOGLE_MAPS_API_KEY set it uses Google
 (Places API (New) autocomplete + details, Geocoding API for pins and pincodes, see
-google_maps.py). Without it, or while Google is failing, it uses OpenStreetMap
-Nominatim (free; ~1 request/second, which the cache + gate below respect).
+google_maps.py). Without it, while Google is failing, or when Google has no match,
+type-ahead falls back to OpenStreetMap: Photon first (typo-tolerant, built for
+autocomplete), then Nominatim (strict matching; ~1 request/second, which the cache
++ gate below respect).
 """
 import hashlib
 import logging
@@ -200,11 +202,16 @@ def touch_address(address):
 # falls through to Nominatim per request, so users still get an answer.
 
 NOMINATIM = 'https://nominatim.openstreetmap.org'
+PHOTON = 'https://photon.komoot.io'
+# lng_min, lat_min, lng_max, lat_max (Photon's bbox order), India incl. islands.
+PHOTON_BBOX = f'{INDIA_BOUNDS[2]},{INDIA_BOUNDS[0]},{INDIA_BOUNDS[3]},{INDIA_BOUNDS[1]}'
+_PHOTON_OSM_TYPES = {'N': 'node', 'W': 'way', 'R': 'relation'}
 _gate_lock = threading.Lock()
 _last_call = [0.0]
 
 REVERSE_TTL = 60 * 60 * 24
 SUGGEST_TTL = 60 * 10
+SUGGEST_MISS_TTL = 60  # an empty answer may be a provider hiccup: don't pin it for long
 PLACE_TTL = 60 * 60 * 24
 PINCODE_TTL = 60 * 60 * 24 * 30
 PINCODE_MISS_TTL = 60 * 60 * 24
@@ -360,6 +367,110 @@ def reverse_geocode(lat, lng):
 
 # ── autocomplete (type-ahead suggestions) ──
 
+def _from_photon(feature):
+    """Photon GeoJSON feature → the app's place dict (same shape as `_from_nominatim`)."""
+    p = feature.get('properties') or {}
+    coords = (feature.get('geometry') or {}).get('coordinates') or []
+    if len(coords) != 2 or (p.get('countrycode') or '').upper() not in ('', 'IN'):
+        return None
+    lng, lat = float(coords[0]), float(coords[1])
+    street = ' '.join(x for x in (p.get('housenumber'), p.get('street')) if x)
+    area = ', '.join(dict.fromkeys(x for x in (street, p.get('locality'), p.get('district')) if x))
+    name = p.get('name') or ''
+    title = name or p.get('street') or p.get('locality') or p.get('district') or p.get('city') or ''
+    city = p.get('city') or ''
+    formatted = ', '.join(dict.fromkeys(
+        x for x in (name, street, p.get('locality'), p.get('district'), city, p.get('state'), p.get('postcode')) if x
+    ))
+    osm_type = _PHOTON_OSM_TYPES.get(p.get('osm_type'), '')
+    return {
+        'title': title,
+        'house': '',
+        'area': area,
+        'city': city,
+        'district': p.get('county', ''),
+        'state': p.get('state', ''),
+        'pincode': _clean_pin(p.get('postcode')),
+        'country': 'IN',
+        'formatted': formatted,
+        'latitude': lat,
+        'longitude': lng,
+        'place_id': f"osm:{osm_type}{p.get('osm_id', '')}" if osm_type else '',
+        'precision': 'rooftop' if p.get('housenumber') else ('street' if p.get('street') else 'area'),
+        'types': [t for t in (p.get('osm_key'), p.get('osm_value')) if t],
+        'provider': 'osm',
+    }
+
+
+def _fill_city_from_pincode(places):
+    """
+    OSM often tags Indian localities without a city (only a mandal / tehsil). Borrow
+    the city from the pincode lookup: cached for 30 days, and at most one uncached
+    lookup per call so type-ahead stays fast.
+    """
+    budget = 1
+    for place in places:
+        pin = place.get('pincode')
+        if place.get('city') or not pin:
+            continue
+        cached = cache.get(f'geo:pin:{pin}')
+        if cached is None and budget > 0:
+            budget -= 1
+            try:
+                cached = lookup_pincode(pin)
+            except AddressError:
+                cached = _MISS
+        if cached and cached != _MISS:
+            place['city'] = cached.get('city') or ''
+            place['district'] = place.get('district') or cached.get('district') or ''
+            place['state'] = place.get('state') or cached.get('state') or ''
+
+
+def _suggestion_from_place(place, q, near):
+    """Shared suggestion shape for OSM-backed providers (coordinates included up front)."""
+    place['serviceable_country'] = in_service_country(place['latitude'], place['longitude'])
+    if place['place_id']:
+        cache.set(f"geo:place:{place['place_id']}", place, PLACE_TTL)
+    title = place['title'] or place['area'] or place['city']
+    rest = place['formatted']
+    if rest.lower().startswith(title.lower()):
+        rest = rest[len(title):].lstrip(', ')
+    return {
+        'place_id': place['place_id'],
+        'title': title,
+        'subtitle': rest,
+        'matches': _word_matches(title, q),
+        'distance_m': haversine_m(near, (place['latitude'], place['longitude'])) if near else None,
+        'types': place['types'],
+        # OSM already has the coordinates; the client can skip the details call.
+        'place': place,
+    }
+
+
+def _photon_suggestions(q, near, limit):
+    params = {'q': q, 'limit': limit + 4, 'lang': 'en', 'bbox': PHOTON_BBOX}
+    if near:
+        params.update(lat=near[0], lon=near[1])
+    data = _http_get(f'{PHOTON}/api', params)
+    places, seen = [], set()
+    for feature in (data.get('features') if isinstance(data, dict) else None) or []:
+        place = _from_photon(feature)
+        if not place or not place['place_id'] or not place['title']:
+            continue
+        # The same stop / locality is often mapped as several nodes a few metres apart.
+        sig = (place['title'].lower(), place['pincode'] or place['area'].lower())
+        if sig in seen:
+            continue
+        seen.add(sig)
+        places.append(place)
+        if len(places) >= limit:
+            break
+    _fill_city_from_pincode(places)
+    for place in places:
+        place['formatted'] = place['formatted'] or ', '.join(x for x in (place['title'], place['city']) if x)
+    return [_suggestion_from_place(p, q, near) for p in places]
+
+
 def _osm_suggestions(q, near, limit):
     params = {'format': 'jsonv2', 'q': q, 'addressdetails': 1, 'countrycodes': 'in', 'limit': limit}
     if near:
@@ -367,30 +478,32 @@ def _osm_suggestions(q, near, limit):
         d = 0.5  # ~55 km box: prefer, don't restrict, nearby matches
         params.update(viewbox=f'{nlng - d},{nlat + d},{nlng + d},{nlat - d}', bounded=0)
     out, seen = [], set()
-    for item in _http_get(f'{NOMINATIM}/search', params) or []:
+    data = _http_get(f'{NOMINATIM}/search', params)
+    for item in data if isinstance(data, list) else []:
         place = _from_nominatim(item)
         # OSM often has the same locality as a node, a way and a boundary.
         sig = (place['title'].lower(), place['formatted'].lower())
         if sig in seen:
             continue
         seen.add(sig)
-        place['serviceable_country'] = in_service_country(place['latitude'], place['longitude'])
-        cache.set(f"geo:place:{place['place_id']}", place, PLACE_TTL)
-        title = place['title'] or place['area'] or place['city']
-        rest = place['formatted']
-        if rest.lower().startswith(title.lower()):
-            rest = rest[len(title):].lstrip(', ')
-        out.append({
-            'place_id': place['place_id'],
-            'title': title,
-            'subtitle': rest,
-            'matches': _word_matches(title, q),
-            'distance_m': haversine_m(near, (place['latitude'], place['longitude'])) if near else None,
-            'types': place['types'],
-            # OSM already has the coordinates; the client can skip the details call.
-            'place': place,
-        })
+        out.append(_suggestion_from_place(place, q, near))
     return out
+
+
+def _open_map_suggestions(q, near, limit):
+    """Photon, then Nominatim. Raises `geocoder_unavailable` only when both fail."""
+    failed = 0
+    for fetch in (_photon_suggestions, _osm_suggestions):
+        try:
+            results = fetch(q, near, limit)
+        except AddressError:
+            failed += 1
+            continue
+        if results:
+            return results
+    if failed == 2:
+        raise _unavailable()
+    return []
 
 
 def autocomplete(query, near=None, session=None, limit=6):
@@ -415,19 +528,21 @@ def autocomplete(query, near=None, session=None, limit=6):
     if hit is not None:
         return {'provider': provider, 'results': hit}
 
-    results = None
+    results = []
     if google:
         try:
             results = gmaps.autocomplete(q, session=session, near=near, limit=limit)
         except gmaps.GoogleMapsError as e:
             logger.info('Google autocomplete fell back to OSM (%s)', e.kind)
+        if not results:
+            # Google failed or had nothing: OSM often knows the locality anyway.
             provider = 'osm'
             if len(q) < 3:
                 return {'provider': provider, 'results': []}
-    if results is None:
-        results = _osm_suggestions(q, near, limit)
+    if not results:
+        results = _open_map_suggestions(q, near, limit)
 
-    cache.set(key, results, SUGGEST_TTL)
+    cache.set(key, results, SUGGEST_TTL if results else SUGGEST_MISS_TTL)
     return {'provider': provider, 'results': results}
 
 
@@ -530,8 +645,8 @@ def search_places(query, near=None, limit=6):
         except gmaps.GoogleMapsError as e:
             logger.info('Google search fell back to OSM (%s)', e.kind)
             results = None
-    if results is None:
-        results = [s['place'] for s in _osm_suggestions(q, near, limit)]
+    if not results:
+        results = [s['place'] for s in _open_map_suggestions(q, near, limit)]
 
-    cache.set(key, results, 60 * 60)
+    cache.set(key, results, 60 * 60 if results else SUGGEST_MISS_TTL)
     return results

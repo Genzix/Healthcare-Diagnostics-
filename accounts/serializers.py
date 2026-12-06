@@ -97,6 +97,8 @@ class UserSerializer(serializers.ModelSerializer):
     mobile = serializers.CharField(source='phone_number', read_only=True)
     registered = serializers.DateTimeField(source='date_joined', read_only=True)
     age = serializers.IntegerField(source='get_age', read_only=True)
+    is_minor = serializers.BooleanField(read_only=True)
+    guardian_required = serializers.BooleanField(source='is_minor', read_only=True)
 
     avatar_initial = serializers.SerializerMethodField()
     gender_display = serializers.SerializerMethodField()
@@ -171,6 +173,12 @@ class UserSerializer(serializers.ModelSerializer):
             'address',
             'pincode',
             'saved_address',
+            'is_minor',
+            'guardian_required',
+            'guardian_name',
+            'guardian_relationship',
+            'guardian_phone',
+            'guardian_consent_at',
             'role',
             'is_staff',
             'is_superuser',
@@ -191,7 +199,18 @@ class UserSerializer(serializers.ModelSerializer):
 class UserProfileUpdateSerializer(serializers.ModelSerializer):
     """
     Serializer for editing user profile (Full name, DOB, gender, email, city, address).
+
+    Minor patients (under ``User.ADULT_AGE`` by the date of birth in effect after
+    this update) must have a parent / guardian on file: name, relationship, a valid
+    mobile and an explicit consent (``guardian_consent: true`` once; stored as
+    ``guardian_consent_at``). The check runs on every update, so a partial PATCH
+    can't leave a minor without a guardian, and changing the DOB to under 18
+    without guardian details is rejected.
     """
+    guardian_consent = serializers.BooleanField(write_only=True, required=False)
+    # Declared so the friendly normaliser below runs before any format check ('98765 43210' is fine).
+    guardian_phone = serializers.CharField(required=False, allow_blank=True, max_length=20)
+
     class Meta:
         model = User
         fields = [
@@ -203,7 +222,51 @@ class UserProfileUpdateSerializer(serializers.ModelSerializer):
             'city',
             'address',
             'pincode',
+            'guardian_name',
+            'guardian_relationship',
+            'guardian_phone',
+            'guardian_consent',
         ]
+
+    def validate_date_of_birth(self, value):
+        if value and value > timezone.localdate():
+            raise serializers.ValidationError('Date of birth cannot be in the future.')
+        return value
+
+    def validate_guardian_name(self, value):
+        return re.sub(r'\s+', ' ', value or '').strip()
+
+    def validate_guardian_phone(self, value):
+        from .family_phone import canonical_phone, is_valid_phone
+        phone = canonical_phone(value)
+        if phone and not is_valid_phone(phone):
+            raise serializers.ValidationError('Enter a valid 10-digit mobile number.')
+        return phone
+
+    def validate(self, attrs):
+        inst = self.instance
+        consent = attrs.pop('guardian_consent', None)
+        dob = attrs.get('date_of_birth', getattr(inst, 'date_of_birth', None))
+        if not User(date_of_birth=dob).is_minor:
+            return attrs
+
+        def current(f):
+            return attrs[f] if f in attrs else (getattr(inst, f, '') or '')
+
+        errors = {}
+        if len(current('guardian_name')) < 2:
+            errors['guardian_name'] = ['Parent or guardian name is required for patients under 18.']
+        if not current('guardian_relationship'):
+            errors['guardian_relationship'] = ['Select how the guardian is related to the patient.']
+        if not current('guardian_phone'):
+            errors['guardian_phone'] = ['Parent or guardian mobile number is required for patients under 18.']
+        if not (consent is True or (consent is None and getattr(inst, 'guardian_consent_at', None))):
+            errors['guardian_consent'] = ['A parent or guardian must give consent for patients under 18.']
+        if errors:
+            raise serializers.ValidationError(errors, code='guardian_required')
+        if consent is True and not getattr(inst, 'guardian_consent_at', None):
+            attrs['guardian_consent_at'] = timezone.now()
+        return attrs
 
 
 class FamilyMemberSerializer(serializers.ModelSerializer):

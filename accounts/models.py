@@ -86,6 +86,21 @@ class User(AbstractBaseUser, PermissionsMixin):
     address = models.TextField(blank=True)
     pincode = models.CharField(max_length=10, blank=True)
 
+    # Parent / legal guardian, required while the patient is under ADULT_AGE
+    # (enforced in UserProfileUpdateSerializer, the only write path for patients).
+    GUARDIAN_RELATIONSHIP_CHOICES = (
+        ('PARENT', 'Parent'),
+        ('LEGAL_GUARDIAN', 'Legal guardian'),
+        ('OTHER', 'Other relative'),
+    )
+    guardian_name = models.CharField(max_length=150, blank=True)
+    guardian_relationship = models.CharField(max_length=20, choices=GUARDIAN_RELATIONSHIP_CHOICES, blank=True)
+    guardian_phone = models.CharField(max_length=17, blank=True, validators=[phone_validator])
+    guardian_consent_at = models.DateTimeField(
+        null=True, blank=True,
+        help_text="When the guardian confirmed consent for a minor patient's tests.",
+    )
+
     is_phone_verified = models.BooleanField(
         default=False,
         help_text="Designates whether this user's phone number has been verified via OTP."
@@ -123,6 +138,8 @@ class User(AbstractBaseUser, PermissionsMixin):
     def get_short_name(self):
         return self.first_name or self.phone_number or self.email or "User"
 
+    ADULT_AGE = 18
+
     def get_age(self):
         if not self.date_of_birth:
             return None
@@ -134,6 +151,15 @@ class User(AbstractBaseUser, PermissionsMixin):
         return today.year - dob.year - (
             (today.month, today.day) < (dob.month, dob.day)
         )
+
+    @property
+    def is_minor(self):
+        age = self.get_age()
+        return age is not None and age < self.ADULT_AGE
+
+    @property
+    def has_guardian(self):
+        return bool(self.guardian_name and self.guardian_relationship and self.guardian_phone and self.guardian_consent_at)
 
 
 class FamilyMember(models.Model):
