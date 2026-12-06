@@ -1400,3 +1400,60 @@ class SlotTimingTests(TestCase):
         self.assertEqual(_resolve_slot(partner, ok.id).id, ok.id)
         res = APIClient().get(f'/api/partners/{partner.id}/slots/?date={soon.date()}')
         self.assertNotIn(past.id, [s['id'] for s in res.data['slots']])
+
+
+class BodyMetricsAccuracyTests(TestCase):
+    """BUG-071–080: decimals, bad input, BMI/BMR formulas, persistence."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from accounts.models import ensure_health_card_tables
+        ensure_health_card_tables()
+
+    def make(self, dob='1990-06-15', gender='MALE', phone='+919876500041'):
+        user = User.objects.create_user(phone_number=phone, first_name='Arun', last_name='Kumar',
+                                        gender=gender, date_of_birth=dob, is_phone_verified=True)
+        c = APIClient(); c.force_authenticate(user=user)
+        return user, c
+
+    def body(self, c):
+        d = c.get('/api/health-card/').data
+        return (d.get('health_card') or d.get('data') or d)['body_metrics']
+
+    def test_decimals_saved_and_persist(self):
+        _, c = self.make()
+        res = c.post('/api/health-card/body-metrics/', {'height_cm': 165.5, 'weight_kg': 60.5}, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        b = self.body(c)  # fresh GET = what a page refresh sees
+        self.assertEqual((b['height']['value'], b['weight']['value']), (165.5, 60.5))
+        self.assertEqual(b['bmi']['value'], round(60.5 / 1.655 ** 2, 1))  # 22.1
+
+    def test_letters_symbols_negative_rejected(self):
+        _, c = self.make()
+        for bad in ({'height_cm': 'abc', 'weight_kg': 60}, {'height_cm': 170, 'weight_kg': '6@'},
+                    {'height_cm': -170, 'weight_kg': 60}, {'height_cm': 170, 'weight_kg': -60}):
+            with self.subTest(bad=bad):
+                self.assertEqual(c.post('/api/health-card/body-metrics/', bad, format='json').status_code, 400)
+        self.assertIsNone(self.body(c)['height']['value'] or None)
+
+    def test_bmr_mifflin_adult(self):
+        user, c = self.make(gender='FEMALE', phone='+919876500042')
+        c.post('/api/health-card/body-metrics/', {'height_cm': 160, 'weight_kg': 55}, format='json')
+        age = user.get_age()
+        self.assertEqual(self.body(c)['bmr']['value'], round(10 * 55 + 6.25 * 160 - 5 * age - 161))
+
+    def test_bmi_band_edge(self):
+        _, c = self.make(phone='+919876500043')
+        # 72.1 kg at 170 cm → BMI 24.948…: Normal (old code said Overweight).
+        c.post('/api/health-card/body-metrics/', {'height_cm': 170, 'weight_kg': 72.1}, format='json')
+        self.assertEqual(self.body(c)['bmi']['category'], 'Normal')
+
+    def test_child_uses_schofield_and_no_adult_band(self):
+        from datetime import date
+        dob = date(date.today().year - 7, 1, 1).isoformat()
+        user, c = self.make(dob=dob, phone='+919876500044')
+        c.post('/api/health-card/body-metrics/', {'height_cm': 120, 'weight_kg': 22}, format='json')
+        b = self.body(c)
+        self.assertEqual(b['bmr']['value'], round(19.59 * 22 + 130.3 * 1.2 + 414.9))
+        self.assertEqual(b['bmi']['category'], 'Check growth chart')

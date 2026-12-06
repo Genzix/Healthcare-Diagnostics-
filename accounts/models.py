@@ -422,7 +422,7 @@ class HealthCardProfile(models.Model):
     # --- Calculations ---
     @property
     def bmi(self):
-        """BMI = weight (kg) / [height (m)]^2"""
+        """BMI = weight (kg) / height (m)², rounded to 1 decimal."""
         if self.height_cm and self.weight_kg and self.height_cm > 0:
             height_m = self.height_cm / 100.0
             return round(self.weight_kg / (height_m ** 2), 1)
@@ -430,29 +430,54 @@ class HealthCardProfile(models.Model):
 
     @property
     def bmi_category(self):
-        val = self.bmi
-        if not val:
+        """
+        WHO adult bands, compared on the unrounded value so 24.96 is "Normal", not "Overweight"
+        (the old <= 24.9 test left a gap between 24.9 and 25). Under 18, BMI is read on
+        age/sex growth charts, so no adult label is given.
+        """
+        if not (self.height_cm and self.weight_kg and self.height_cm > 0):
             return "Needs height + weight"
+        age = self.user.get_age()
+        if age is not None and age < 18:
+            return "Check growth chart"
+        val = self.weight_kg / ((self.height_cm / 100.0) ** 2)
         if val < 18.5:
             return "Underweight"
-        elif val <= 24.9:
+        if val < 25:
             return "Normal"
-        elif val <= 29.9:
+        if val < 30:
             return "Overweight"
-        else:
-            return "Obese"
+        return "Obese"
+
+    # Schofield (WHO/FAO/UNU 1985) weight + height equations for under-18s: (max_age, a·W, b·H(m), c).
+    _SCHOFIELD = {
+        'MALE': ((3, 0.167, 1517.4, -617.6), (10, 19.59, 130.3, 414.9), (18, 16.25, 137.2, 515.5)),
+        'FEMALE': ((3, 16.252, 1023.2, -413.5), (10, 16.969, 161.8, 371.2), (18, 8.365, 465.0, 200.0)),
+    }
 
     @property
     def bmr(self):
-        """Mifflin-St Jeor formula: 10*W + 6.25*H - 5*Age (+5 for men, -161 for women)"""
+        """
+        Resting energy, kcal/day.
+          18+:   Mifflin-St Jeor  10·W + 6.25·H(cm) − 5·age  (+5 men, −161 women, −78 midpoint if unspecified)
+          <18:   Schofield W+H by age band and sex (Mifflin isn't validated in children)
+        Needs height, weight and age (0 is a valid age for a baby).
+        """
         age = self.user.get_age()
-        if not (self.height_cm and self.weight_kg and age):
+        if not (self.height_cm and self.weight_kg) or age is None:
             return None
-        base = (10 * self.weight_kg) + (6.25 * self.height_cm) - (5 * age)
+        w, h = self.weight_kg, self.height_cm
         gender = (self.user.gender or '').upper()
+        if age < 18:
+            def schofield(sex):
+                _, a, b, c = next(band for band in self._SCHOFIELD[sex] if age < band[0])
+                return a * w + b * (h / 100.0) + c
+            value = schofield(gender) if gender in self._SCHOFIELD else (schofield('MALE') + schofield('FEMALE')) / 2
+            return round(value)
+        base = (10 * w) + (6.25 * h) - (5 * age)
         if gender == 'MALE':
             return round(base + 5)
-        elif gender == 'FEMALE':
+        if gender == 'FEMALE':
             return round(base - 161)
         return round(base - 78)
 
