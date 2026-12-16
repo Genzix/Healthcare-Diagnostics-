@@ -130,7 +130,7 @@ class PartnerTestPricingSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = PartnerTestPricing
-        fields = ['id', 'partner', 'test', 'test_name', 'test_code', 'price', 'is_available']
+        fields = ['id', 'partner', 'test', 'test_name', 'test_code', 'code', 'mrp', 'price', 'partner_price', 'is_available', 'partner_paused']
 
 
 class PartnerPackagePricingSerializer(serializers.ModelSerializer):
@@ -139,7 +139,7 @@ class PartnerPackagePricingSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = PartnerPackagePricing
-        fields = ['id', 'partner', 'package', 'package_name', 'package_code', 'price', 'is_available']
+        fields = ['id', 'partner', 'package', 'package_name', 'package_code', 'code', 'mrp', 'price', 'partner_price', 'is_available', 'partner_paused']
 
 
 class DiagnosticPartnerSerializer(serializers.ModelSerializer):
@@ -164,12 +164,51 @@ class DiagnosticPartnerSerializer(serializers.ModelSerializer):
             'offers_home_collection',
             'home_collection_fee',
             'status',
+            'code',
+            'menu_mode',
+            'payout_percent',
             'service_areas_count',
             'created_at',
         ]
         extra_kwargs = {
             'user': {'required': False, 'allow_null': True},
+            'code': {'required': False, 'allow_null': True, 'validators': []},
         }
+
+    def validate_code(self, value):
+        import re
+        code = re.sub(r'\s+', '-', (value or '').strip().upper())
+        if not code:
+            return None  # regenerated on save
+        from .menu import PARTNER_CODE_RE
+        if not PARTNER_CODE_RE.match(code):
+            raise serializers.ValidationError('Use 2–20 letters, numbers or hyphens.')
+        clash = DiagnosticPartner.objects.filter(code=code)
+        if self.instance is not None:
+            clash = clash.exclude(pk=self.instance.pk)
+        if clash.exists():
+            raise serializers.ValidationError(f'Code {code} is already used by another partner.')
+        return code
+
+    def validate_payout_percent(self, value):
+        if value is not None and not (0 <= value <= 100):
+            raise serializers.ValidationError('Payout % must be between 0 and 100.')
+        return value
+
+    ADMIN_ONLY = ('code', 'menu_mode', 'payout_percent')
+
+    def validate(self, attrs):
+        # Self-registration / public paths must not pick their own code, menu or payout.
+        if not self.context.get('include_internal'):
+            for f in self.ADMIN_ONLY:
+                attrs.pop(f, None)
+        return attrs
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        if not self.context.get('include_internal'):
+            data.pop('payout_percent', None)
+        return data
 
 
 class DiagnosticPartnerDetailSerializer(serializers.ModelSerializer):
@@ -198,9 +237,18 @@ class DiagnosticPartnerDetailSerializer(serializers.ModelSerializer):
             'offers_home_collection',
             'home_collection_fee',
             'status',
+            'code',
+            'menu_mode',
+            'payout_percent',
             'service_areas',
             'created_at',
         ]
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        if not self.context.get('include_internal'):
+            data.pop('payout_percent', None)
+        return data
 
 
 class PartnerProfileUpdateSerializer(serializers.ModelSerializer):

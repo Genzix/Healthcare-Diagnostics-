@@ -15,6 +15,7 @@ from .views import (
     PartnerDashboardSummaryView,
     AdminPartnerListCreateView,
     AdminPartnerDetailView,
+    AdminPartnerMenuView,
     PartnerLoginView,
     PartnerRegistrationView,
 )
@@ -32,6 +33,7 @@ urlpatterns = [
     # Admin Partner Management Endpoints
     path('api/admin/partners/', AdminPartnerListCreateView.as_view(), name='api_admin_partners_list_create'),
     path('api/admin/partners/<int:pk>/', AdminPartnerDetailView.as_view(), name='api_admin_partner_detail'),
+    path('api/admin/partners/<int:pk>/menu/', AdminPartnerMenuView.as_view(), name='api_admin_partner_menu'),
 
     # Partner Auth & Dashboard Endpoints
     path('api/partner/register/', PartnerRegistrationView.as_view(), name='api_partner_register'),

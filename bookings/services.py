@@ -406,45 +406,50 @@ def calculate_booking_pricing(partner: DiagnosticPartner, test_ids: list, packag
     if patient_count < 1 or patient_count > limit:
         return None, f"One booking can cover between 1 and {limit} patients."
 
+    # 1–2. Resolve every item against this partner's menu (code + MRP / price / payout).
+    from partners.menu import offers_for
+
     items_breakdown = []
     subtotal = Decimal('0.00')
-
-    # 1. Calculate Tests Pricing
-    if test_ids:
-        tests = DiagnosticTest.objects.filter(id__in=test_ids, is_available=True)
-        # Check partner custom pricing overrides
-        partner_test_prices = {
-            pt.test_id: pt.price
-            for pt in PartnerTestPricing.objects.filter(partner=partner, test__in=tests, is_available=True)
-        }
-        for test in tests:
-            price = partner_test_prices.get(test.id, test.base_price)
-            subtotal += price
+    payout = Decimal('0.00')
+    payout_known = True
+    not_offered = []
+    for kind, ids, Model, label in (
+        ('test', test_ids, DiagnosticTest, 'TEST'),
+        ('package', package_ids, HealthPackage, 'PACKAGE'),
+    ):
+        ids = list(dict.fromkeys(int(i) for i in (ids or [])))
+        if not ids:
+            continue
+        items = list(Model.objects.filter(id__in=ids))
+        found = {i.pk for i in items}
+        if len(found) != len(ids):
+            return None, f"Some selected {kind}s no longer exist. Please refresh and try again."
+        offers = offers_for(partner, kind, items=items)
+        for item in sorted(items, key=lambda i: ids.index(i.pk)):
+            o = offers[item.pk]
+            if not o.offered:
+                not_offered.append(item.name)
+                continue
+            subtotal += o.price
+            if o.partner_price is None:
+                payout_known = False
+            else:
+                payout += o.partner_price
             items_breakdown.append({
-                'item_type': 'TEST',
-                'id': test.id,
-                'name': test.name,
-                'code': test.code,
-                'price': float(price),
+                'item_type': label,
+                'id': item.pk,
+                'name': item.name,
+                'code': item.code,
+                'item_code': o.code,
+                'price': float(o.price),
+                'mrp': float(o.mrp) if o.mrp is not None else None,
+                'discount_percent': o.public()['discount_percent'],
+                '_partner_price': o.partner_price,
             })
-
-    # 2. Calculate Packages Pricing
-    if package_ids:
-        packages = HealthPackage.objects.filter(id__in=package_ids, is_available=True)
-        partner_package_prices = {
-            pp.package_id: pp.price
-            for pp in PartnerPackagePricing.objects.filter(partner=partner, package__in=packages, is_available=True)
-        }
-        for pkg in packages:
-            price = partner_package_prices.get(pkg.id, pkg.price)
-            subtotal += price
-            items_breakdown.append({
-                'item_type': 'PACKAGE',
-                'id': pkg.id,
-                'name': pkg.name,
-                'code': pkg.code,
-                'price': float(price),
-            })
+    if not_offered:
+        names = ', '.join(not_offered[:3]) + (f' and {len(not_offered) - 3} more' if len(not_offered) > 3 else '')
+        return None, f"{partner.centre_name} does not currently offer {names}. Please choose another centre."
 
     # 3. Home Collection Fee & Serviceability Check
     home_collection_fee = Decimal('0.00')
@@ -470,7 +475,12 @@ def calculate_booking_pricing(partner: DiagnosticPartner, test_ids: list, packag
             'total_amount': total,
             'advance_amount_due': advance,
             'balance_amount_due': balance,
+            # The home collection fee goes to the centre that sends the technician.
+            'partner_payout_amount': (payout + fee_share) if payout_known else None,
         })
+    mrp_total = sum(
+        (Decimal(str(i['mrp'] if i['mrp'] is not None else i['price'])) for i in items_breakdown), Decimal('0.00')
+    )
 
     total_amount = sum((p['total_amount'] for p in per_patient), Decimal('0.00'))
     advance_amount = sum((p['advance_amount_due'] for p in per_patient), Decimal('0.00'))
@@ -484,8 +494,13 @@ def calculate_booking_pricing(partner: DiagnosticPartner, test_ids: list, packag
         'total_amount': float(total_amount),
         'advance_amount_due_30_percent': float(advance_amount),
         'balance_amount_due_70_percent': float(balance_amount),
-        'items': items_breakdown,
-        'per_patient': [{k: float(v) for k, v in p.items()} for p in per_patient],
+        'mrp_total': float(mrp_total * patient_count),
+        'savings_amount': float((mrp_total - subtotal) * patient_count),
+        'items': [{k: v for k, v in i.items() if not k.startswith('_')} for i in items_breakdown],
+        'per_patient': [
+            {k: float(v) for k, v in p.items() if k != 'partner_payout_amount'} for p in per_patient
+        ],
+        '_items': items_breakdown,
         '_ledgers': per_patient,  # Decimal rows for booking creation; stripped from API responses
     }, None
 
@@ -609,6 +624,9 @@ def _item_templates(pricing_items):
             'package': pkgs.get(i['id']) if i['item_type'] == 'PACKAGE' else None,
             'item_name': i['name'],
             'price': Decimal(str(i['price'])),
+            'item_code': i.get('item_code', ''),
+            'mrp': Decimal(str(i['mrp'])) if i.get('mrp') is not None else None,
+            'partner_price': i.get('_partner_price'),
         }
         for i in pricing_items
     ]
@@ -631,6 +649,7 @@ def _create_booking_row(user, partner, service_mode, patient, location, slot, le
         total_amount=ledger['total_amount'],
         advance_amount_due=ledger['advance_amount_due'],
         balance_amount_due=ledger['balance_amount_due'],
+        partner_payout_amount=ledger.get('partner_payout_amount'),
         booking_status=wf.AWAITING_ADVANCE_PAYMENT,
         payment_status='PENDING',
     )
@@ -668,7 +687,7 @@ def create_booking_order(user, data: dict):
 
     booking = _create_booking_row(
         user, partner, service_mode, patient, location, slot,
-        pricing['_ledgers'][0], _item_templates(pricing['items']),
+        pricing['_ledgers'][0], _item_templates(pricing['_items']),
     )
     if location['collection_address_ref']:
         from accounts.addresses import touch_address
@@ -728,7 +747,7 @@ def create_group_booking_order(user, data: dict):
         )
 
     pricing = _price_or_raise(partner, data, service_mode, location['collection_pincode'], len(patients))
-    templates = _item_templates(pricing['items'])
+    templates = _item_templates(pricing['_items'])
     group_ref = _new_group_ref()
     bookings = [
         _create_booking_row(user, partner, service_mode, patient, location, slot, ledger, templates, group_ref=group_ref)

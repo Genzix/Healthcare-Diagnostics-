@@ -105,7 +105,13 @@ class BookingStatusLogSerializer(serializers.ModelSerializer):
 class BookingItemSerializer(serializers.ModelSerializer):
     class Meta:
         model = BookingItem
-        fields = ['id', 'item_type', 'item_name', 'price', 'test', 'package']
+        fields = ['id', 'item_type', 'item_name', 'item_code', 'mrp', 'price', 'partner_price', 'test', 'package']
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        if _audience(self) == wf.PATIENT:
+            data.pop('partner_price', None)  # partner payouts are never shown to patients
+        return data
 
 
 class PaymentSerializer(serializers.ModelSerializer):
@@ -169,7 +175,7 @@ class BookingDetailSerializer(serializers.ModelSerializer):
             'collection_contact_name', 'collection_contact_phone',
             'centre_name_snapshot', 'centre_address_snapshot',
             'booking_date', 'slot_start_time', 'slot_end_time',
-            'subtotal_amount', 'home_collection_fee', 'discount_amount', 'total_amount',
+            'subtotal_amount', 'home_collection_fee', 'discount_amount', 'total_amount', 'partner_payout_amount',
             'advance_amount_due', 'advance_amount_paid', 'balance_amount_due', 'balance_amount_paid',
             'booking_status', 'status_label', 'payment_status', 'payment_plan', 'amount_paid', 'amount_outstanding',
             'payment_options', 'lab_progress', 'next_actions', 'can_cancel',
@@ -189,6 +195,8 @@ class BookingDetailSerializer(serializers.ModelSerializer):
         if not self._visible_to_patient(obj):
             for f in self.REPORT_PRIVATE_FIELDS:
                 data[f] = None
+        if _audience(self) == wf.PATIENT:
+            data.pop('partner_payout_amount', None)
         return data
 
     def _visible_to_patient(self, obj):

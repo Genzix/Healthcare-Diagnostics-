@@ -129,6 +129,11 @@ class Booking(models.Model):
     subtotal_amount = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
     home_collection_fee = models.DecimalField(max_digits=8, decimal_places=2, default=Decimal('0.00'))
     discount_amount = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
+    partner_payout_amount = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        help_text="What the partner earns for this booking (item payouts + home collection fee). "
+                  "Blank when an item had no payout configured. Never shown to patients."
+    )
     total_amount = models.DecimalField(max_digits=10, decimal_places=2)  # final displayed booking amount
 
     advance_amount_due = models.DecimalField(
@@ -273,6 +278,13 @@ class BookingItem(models.Model):
     )
     item_name = models.CharField(max_length=200)
     price = models.DecimalField(max_digits=10, decimal_places=2)
+    # Snapshots at booking time, so later menu price changes never rewrite history.
+    item_code = models.CharField(max_length=80, blank=True, default='', help_text="Partner item code at booking time")
+    mrp = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    partner_price = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        help_text="Partner payout for this item at booking time (internal: never shown to patients)"
+    )
 
     class Meta:
         verbose_name = 'Booking Item'

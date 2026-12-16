@@ -27,6 +27,23 @@ from .serializers import (
     PartnerProfileUpdateSerializer,
     CheckServiceabilitySerializer,
 )
+from diagnostics.views import IsCatalogueAdmin
+
+from . import menu as partner_menu
+from .menu import MenuError
+
+ADMIN_CTX = {'include_internal': True}
+
+
+class IsMenuAdmin(IsCatalogueAdmin):
+    message = 'Only admins can manage partner menus and payouts.'
+
+
+def _id_list(raw):
+    """'1,2, 3' or ['1','2'] → [1, 2, 3]; junk is ignored."""
+    if isinstance(raw, (list, tuple)):
+        raw = ','.join(map(str, raw))
+    return [int(x) for x in re.findall(r'\d+', raw or '')]
 
 
 # =====================================================================
@@ -78,6 +95,12 @@ class PartnerListView(APIView):
                 Q(address_line__icontains=search) |
                 Q(city__icontains=search)
             )
+
+        # Only centres that sell everything in the basket (respects CUSTOM menus and pauses).
+        test_ids = _id_list(request.query_params.get('test_ids'))
+        package_ids = _id_list(request.query_params.get('package_ids'))
+        if test_ids or package_ids:
+            queryset = partner_menu.partners_offering(queryset, test_ids, package_ids)
 
         serializer = DiagnosticPartnerSerializer(queryset, many=True)
         return Response(
@@ -860,70 +883,72 @@ class PartnerSlotDetailView(APIView):
         return Response({"success": True, "message": "Slot deleted."}, status=status.HTTP_200_OK)
 
 
-class PartnerTestPricingManageView(APIView):
+class _PartnerMenuPortalView(APIView):
     """
-    Partner Dashboard: Manage custom test prices and availability.
+    Partner Dashboard: the centre's menu with patient prices and what the centre earns.
+
+    GET   → {items: [{id, code, name, mrp, price, you_earn, paused, live}], totals}
+    POST  {id | test_id | package_id, paused: bool}  → pause / resume one item.
+
+    Prices are set by the 1MinDoc admin per partner; partners can only pause
+    items they temporarily can't run (e.g. reagent out of stock).
     """
     permission_classes = [IsAuthenticated]
+    kind = 'test'
 
     def get(self, request, *args, **kwargs):
         partner = get_partner_for_user(request.user)
         if not partner:
             return Response({"success": False, "message": "Partner profile required."}, status=status.HTTP_403_FORBIDDEN)
-        pricings = partner.test_pricings.select_related('test').all()
-        serializer = PartnerTestPricingSerializer(pricings, many=True)
-        return Response({"success": True, "test_pricings": serializer.data}, status=status.HTTP_200_OK)
+        offers = partner_menu.menu_items(partner, self.kind, only_menu=True)
+        rows = [partner_menu.partner_row(o) for o in offers
+                if o.offered or (o.row is not None and o.row.partner_paused and o.row.is_available)]
+        live = [r for r in rows if r['live']]
+        return Response({
+            "success": True,
+            "partner": {"id": partner.id, "code": partner.code, "menu_mode": partner.menu_mode},
+            "count": len(rows),
+            "live_count": len(live),
+            "paused_count": sum(1 for r in rows if r['paused']),
+            "items": rows,
+            # legacy key read by older portal builds
+            f"{self.kind}_pricings": rows,
+        }, status=status.HTTP_200_OK)
 
     def post(self, request, *args, **kwargs):
         partner = get_partner_for_user(request.user)
         if not partner:
             return Response({"success": False, "message": "Partner profile required."}, status=status.HTTP_403_FORBIDDEN)
-        test_id = request.data.get('test_id')
-        price = request.data.get('price')
-        is_available = request.data.get('is_available', True)
+        data = request.data
+        item_id = data.get('id') or data.get(f'{self.kind}_id')
+        if 'price' in data and 'paused' not in data and 'is_available' not in data:
+            return Response({
+                "success": False,
+                "message": "Prices are set by 1MinDoc for your centre. Contact support to change them.",
+            }, status=status.HTTP_403_FORBIDDEN)
+        if 'paused' in data:
+            paused = str(data.get('paused')).lower() in ('true', '1', 'yes')
+        else:
+            paused = str(data.get('is_available', True)).lower() not in ('true', '1', 'yes')
+        try:
+            offer = partner_menu.set_paused(partner, self.kind, item_id, paused)
+        except MenuError as e:
+            return Response({"success": False, "message": e.message}, status=e.status)
+        row = partner_menu.partner_row(offer)
+        return Response({
+            "success": True,
+            "message": f"{row['name']} {'paused' if paused else 'is live again'}.",
+            "item": row,
+            "pricing": row,
+        }, status=status.HTTP_200_OK)
 
-        pricing, created = PartnerTestPricing.objects.update_or_create(
-            partner=partner,
-            test_id=test_id,
-            defaults={'price': price, 'is_available': is_available}
-        )
-        return Response(
-            {"success": True, "message": "Test pricing updated.", "pricing": PartnerTestPricingSerializer(pricing).data},
-            status=status.HTTP_200_OK
-        )
+
+class PartnerTestPricingManageView(_PartnerMenuPortalView):
+    kind = 'test'
 
 
-class PartnerPackagePricingManageView(APIView):
-    """
-    Partner Dashboard: Manage custom package prices and availability.
-    """
-    permission_classes = [IsAuthenticated]
-
-    def get(self, request, *args, **kwargs):
-        partner = get_partner_for_user(request.user)
-        if not partner:
-            return Response({"success": False, "message": "Partner profile required."}, status=status.HTTP_403_FORBIDDEN)
-        pricings = partner.package_pricings.select_related('package').all()
-        serializer = PartnerPackagePricingSerializer(pricings, many=True)
-        return Response({"success": True, "package_pricings": serializer.data}, status=status.HTTP_200_OK)
-
-    def post(self, request, *args, **kwargs):
-        partner = get_partner_for_user(request.user)
-        if not partner:
-            return Response({"success": False, "message": "Partner profile required."}, status=status.HTTP_403_FORBIDDEN)
-        package_id = request.data.get('package_id')
-        price = request.data.get('price')
-        is_available = request.data.get('is_available', True)
-
-        pricing, created = PartnerPackagePricing.objects.update_or_create(
-            partner=partner,
-            package_id=package_id,
-            defaults={'price': price, 'is_available': is_available}
-        )
-        return Response(
-            {"success": True, "message": "Package pricing updated.", "pricing": PartnerPackagePricingSerializer(pricing).data},
-            status=status.HTTP_200_OK
-        )
+class PartnerPackagePricingManageView(_PartnerMenuPortalView):
+    kind = 'package'
 
 
 class PartnerDashboardSummaryView(APIView):
@@ -954,7 +979,9 @@ class PartnerDashboardSummaryView(APIView):
         awaiting_release = by_status.get(wf.REPORT_VERIFIED, 0)
         completed = count_of(wf.COMPLETED)
         live = bookings.exclude(booking_status__in=wf.VOID)
-        money = live.aggregate(adv=Sum('advance_amount_paid'), due=Sum('balance_amount_due'), paid=Sum('balance_amount_paid'))
+        money = live.aggregate(adv=Sum('advance_amount_paid'), due=Sum('balance_amount_due'), paid=Sum('balance_amount_paid'),
+                               earned=Sum('partner_payout_amount', filter=Q(booking_status__in=wf.COMPLETED)),
+                               pipeline=Sum('partner_payout_amount'))
         outstanding = max((money['due'] or 0) - (money['paid'] or 0), 0)
         today = bookings.filter(booking_date=timezone.localdate()).exclude(booking_status__in=wf.VOID).count()
 
@@ -984,6 +1011,8 @@ class PartnerDashboardSummaryView(APIView):
                     "total_advance_collected": float(money['adv'] or 0),
                     "outstanding_balance": float(outstanding),
                     "today_count": today,
+                    "earnings_completed": float(money['earned'] or 0),
+                    "earnings_pipeline": float(money['pipeline'] or 0),
                     "status_breakdown": {s: by_status.get(s, 0) for s in wf.PIPELINE},
                 }
             },
@@ -1022,7 +1051,7 @@ class AdminPartnerListCreateView(APIView):
                 Q(city__icontains=search)
             )
 
-        serializer = DiagnosticPartnerDetailSerializer(queryset, many=True)
+        serializer = DiagnosticPartnerDetailSerializer(queryset, many=True, context=ADMIN_CTX)
         return Response({
             "success": True,
             "count": queryset.count(),
@@ -1036,7 +1065,7 @@ class AdminPartnerListCreateView(APIView):
         user_id = data.get('user_id') or data.get('user')
         password = data.pop('password', None)
 
-        serializer = DiagnosticPartnerSerializer(data=data)
+        serializer = DiagnosticPartnerSerializer(data=data, context=ADMIN_CTX)
         if not serializer.is_valid():
             return Response({
                 "success": False,
@@ -1094,7 +1123,7 @@ class AdminPartnerListCreateView(APIView):
                         defaults={'city': partner.city, 'is_active': True}
                     )
 
-        detail_serializer = DiagnosticPartnerDetailSerializer(partner)
+        detail_serializer = DiagnosticPartnerDetailSerializer(partner, context=ADMIN_CTX)
         return Response({
             "success": True,
             "message": f"Diagnostic partner '{partner.centre_name}' onboarded successfully.",
@@ -1122,20 +1151,20 @@ class AdminPartnerDetailView(APIView):
         partner = self.get_object(pk)
         if not partner:
             return Response({"success": False, "message": "Diagnostic partner not found."}, status=status.HTTP_404_NOT_FOUND)
-        return Response({"success": True, "partner": DiagnosticPartnerDetailSerializer(partner).data}, status=status.HTTP_200_OK)
+        return Response({"success": True, "partner": DiagnosticPartnerDetailSerializer(partner, context=ADMIN_CTX).data}, status=status.HTTP_200_OK)
 
     def patch(self, request, pk, *args, **kwargs):
         partner = self.get_object(pk)
         if not partner:
             return Response({"success": False, "message": "Diagnostic partner not found."}, status=status.HTTP_404_NOT_FOUND)
-        serializer = DiagnosticPartnerSerializer(partner, data=request.data, partial=True)
+        serializer = DiagnosticPartnerSerializer(partner, data=request.data, partial=True, context=ADMIN_CTX)
         if not serializer.is_valid():
             return Response({"success": False, "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
         updated = serializer.save()
         return Response({
             "success": True,
             "message": f"Partner '{updated.centre_name}' updated successfully.",
-            "partner": DiagnosticPartnerDetailSerializer(updated).data,
+            "partner": DiagnosticPartnerDetailSerializer(updated, context=ADMIN_CTX).data,
         }, status=status.HTTP_200_OK)
 
     def put(self, request, pk, *args, **kwargs):
@@ -1152,3 +1181,96 @@ class AdminPartnerDetailView(APIView):
             "message": f"Partner '{partner_name}' deleted successfully."
         }, status=status.HTTP_200_OK)
 
+
+
+
+# =====================================================================
+# Admin: per-partner menu (tests & packages, codes, three prices)
+# =====================================================================
+
+class AdminPartnerMenuView(APIView):
+    """
+    GET  /api/admin/partners/<id>/menu/?kind=test|package
+         → every catalogue item resolved for this partner: on_menu, code, mrp / price /
+           partner_price (effective + override + catalogue default), margin, warnings,
+           plus a summary of both kinds.
+
+    POST /api/admin/partners/<id>/menu/   (JSON)
+         {"action": "add",    "kind": "test", "ids": [..]}            put on the menu
+         {"action": "remove", "kind": "test", "ids": [..]}            take off (prices kept)
+         {"action": "reset",  "kind": "test", "ids": [..]}            forget overrides & code
+         {"action": "update", "kind": "test", "items": [{id, mrp?, price?, partner_price?, code?, on_menu?}],
+                              "dry_run": false}                         null = follow catalogue
+         {"action": "rule",   "kind": "test", "ids": [..], "rule": {...}, "dry_run": true}
+         {"action": "settings", "menu_mode": "CUSTOM", "payout_percent": 70, "code": "1MD-HYD"}
+    """
+    permission_classes = [IsMenuAdmin]
+
+    def _partner(self, pk):
+        return DiagnosticPartner.objects.filter(pk=pk).first()
+
+    def _payload(self, partner, kind):
+        offers = partner_menu.menu_items(partner, kind)
+        return {
+            "success": True,
+            "partner": {
+                "id": partner.id,
+                "centre_name": partner.centre_name,
+                "code": partner.code,
+                "menu_mode": partner.menu_mode,
+                "payout_percent": float(partner.payout_percent) if partner.payout_percent is not None else None,
+            },
+            "kind": kind,
+            "summary": partner_menu.menu_summary(partner),
+            "items": [partner_menu.admin_row(o) for o in offers],
+        }
+
+    def get(self, request, pk, *args, **kwargs):
+        partner = self._partner(pk)
+        if not partner:
+            return Response({"success": False, "message": "Diagnostic partner not found."}, status=status.HTTP_404_NOT_FOUND)
+        kind = request.query_params.get('kind', 'test')
+        if kind not in partner_menu.KINDS:
+            return Response({"success": False, "message": "kind must be test or package."}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(self._payload(partner, kind), status=status.HTTP_200_OK)
+
+    def post(self, request, pk, *args, **kwargs):
+        partner = self._partner(pk)
+        if not partner:
+            return Response({"success": False, "message": "Diagnostic partner not found."}, status=status.HTTP_404_NOT_FOUND)
+        data = request.data if isinstance(request.data, dict) else {}
+        action = data.get('action')
+        kind = data.get('kind', 'test')
+        if kind not in partner_menu.KINDS:
+            return Response({"success": False, "message": "kind must be test or package."}, status=status.HTTP_400_BAD_REQUEST)
+        dry_run = str(data.get('dry_run', False)).lower() in ('true', '1')
+        try:
+            if action == 'add':
+                result = partner_menu.set_on_menu(partner, kind, data.get('ids'), on=True)
+            elif action == 'remove':
+                result = partner_menu.set_on_menu(partner, kind, data.get('ids'), on=False)
+            elif action == 'reset':
+                result = partner_menu.reset(partner, kind, data.get('ids'))
+            elif action == 'update':
+                result = partner_menu.update(partner, kind, data.get('items'), dry_run=dry_run)
+            elif action == 'rule':
+                result = partner_menu.apply_rule(partner, kind, data.get('ids'), data.get('rule'), dry_run=dry_run)
+            elif action == 'settings':
+                fields = {k: data[k] for k in ('menu_mode', 'payout_percent', 'code') if k in data}
+                ser = DiagnosticPartnerSerializer(partner, data=fields, partial=True, context=ADMIN_CTX)
+                if not ser.is_valid():
+                    return Response({"success": False, "message": _first_error(ser.errors), "errors": ser.errors},
+                                    status=status.HTTP_400_BAD_REQUEST)
+                if 'menu_mode' in fields and fields['menu_mode'] not in (DiagnosticPartner.MENU_FULL, DiagnosticPartner.MENU_CUSTOM):
+                    return Response({"success": False, "message": "menu_mode must be FULL or CUSTOM."}, status=status.HTTP_400_BAD_REQUEST)
+                partner = ser.save()
+                result = {"settings": "saved"}
+            else:
+                return Response({"success": False, "message": "Unknown action."}, status=status.HTTP_400_BAD_REQUEST)
+        except MenuError as e:
+            return Response({"success": False, "message": e.message, "errors": e.errors}, status=e.status)
+
+        if dry_run:
+            return Response({"success": True, "result": result}, status=status.HTTP_200_OK)
+        partner.refresh_from_db()
+        return Response({"success": True, "result": result, **self._payload(partner, kind)}, status=status.HTTP_200_OK)

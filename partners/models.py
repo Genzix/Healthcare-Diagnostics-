@@ -45,6 +45,28 @@ class DiagnosticPartner(models.Model):
         help_text="Allow patients to book without an online advance and pay cash / UPI to the collector or at the centre"
     )
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='PENDING')
+
+    # ── Menu: what this centre sells, and the money split ──
+    MENU_FULL = 'FULL'
+    MENU_CUSTOM = 'CUSTOM'
+    MENU_MODE_CHOICES = (
+        (MENU_FULL, 'Whole catalogue (overrides optional)'),
+        (MENU_CUSTOM, 'Only selected tests & packages'),
+    )
+    code = models.CharField(
+        max_length=20, unique=True, null=True, blank=True,
+        help_text="Short partner code, auto-generated from the centre name and city (e.g. 1MD-HYD)"
+    )
+    menu_mode = models.CharField(
+        max_length=10, choices=MENU_MODE_CHOICES, default=MENU_FULL,
+        help_text="FULL: every catalogue item is offered at catalogue prices unless overridden. "
+                  "CUSTOM: only the items added to this partner's menu are offered."
+    )
+    payout_percent = models.DecimalField(
+        max_digits=5, decimal_places=2, null=True, blank=True,
+        help_text="Default partner payout as % of the patient price, used when an item has no "
+                  "partner price of its own and the catalogue has no lab-to-lab price"
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -60,6 +82,11 @@ class DiagnosticPartner(models.Model):
         # Stray spaces in the stored city made centres invisible to the patient search.
         from .cities import tidy_city
         self.city = tidy_city(self.city)
+        if not self.code:
+            from .menu import generate_partner_code
+            self.code = generate_partner_code(self.centre_name, self.city, exclude_pk=self.pk)
+            if kwargs.get('update_fields') is not None:
+                kwargs['update_fields'] = {*kwargs['update_fields'], 'code'}
         super().save(*args, **kwargs)
 
     def is_serviceable(self, pincode):
@@ -171,9 +198,53 @@ class PartnerSlot(models.Model):
         return self.is_active and (self.booked_count < self.max_capacity) and not self.has_started
 
 
-class PartnerTestPricing(models.Model):
+class PartnerOfferingBase(models.Model):
+    """Shared shape of a partner's test / package offering."""
+    code = models.CharField(
+        max_length=80, blank=True, default='', db_index=True,
+        help_text="Partner-specific item code; generated as <partner code>-<catalogue code> when blank"
+    )
+    mrp = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        help_text="Actual price shown struck-through to patients (blank = catalogue MRP)"
+    )
+    price = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        help_text="Discounted price the patient pays (blank = catalogue price)"
+    )
+    partner_price = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        help_text="What the partner earns for this item (blank = catalogue lab price / partner payout %)"
+    )
+    is_available = models.BooleanField(
+        default=True,
+        help_text="Admin: on the partner's menu. Off = removed from this partner (prices kept)"
+    )
+    partner_paused = models.BooleanField(
+        default=False,
+        help_text="Partner has temporarily paused this item (e.g. reagent out of stock)"
+    )
+    created_at = models.DateTimeField(auto_now_add=True, null=True)
+    updated_at = models.DateTimeField(auto_now=True, null=True)
+
+    class Meta:
+        abstract = True
+
+    def save(self, *args, **kwargs):
+        if not self.code:
+            from .menu import offering_code
+            self.code = offering_code(self.partner, self.item)
+            if kwargs.get('update_fields') is not None:
+                kwargs['update_fields'] = {*kwargs['update_fields'], 'code'}
+        super().save(*args, **kwargs)
+
+
+class PartnerTestPricing(PartnerOfferingBase):
     """
-    Partner-specific test price and availability overrides.
+    One test on a partner's menu, with this partner's own code and prices.
+
+    Every price is optional: blank means "follow the catalogue", so a catalogue
+    price change flows through to every partner that hasn't overridden it.
     """
     partner = models.ForeignKey(
         DiagnosticPartner,
@@ -185,21 +256,33 @@ class PartnerTestPricing(models.Model):
         on_delete=models.CASCADE,
         related_name='partner_pricings'
     )
-    price = models.DecimalField(max_digits=10, decimal_places=2)
-    is_available = models.BooleanField(default=True)
 
     class Meta:
         verbose_name = 'Partner Test Pricing'
         verbose_name_plural = 'Partner Test Pricings'
         unique_together = ('partner', 'test')
+        constraints = [
+            models.UniqueConstraint(
+                fields=['partner', 'code'],
+                condition=~models.Q(code=''),
+                name='uniq_partner_test_code',
+            ),
+        ]
+
+    @property
+    def item(self):
+        return self.test
 
     def __str__(self):
-        return f"{self.partner.centre_name} - {self.test.name}: ₹{self.price}"
+        return f"{self.partner.centre_name} - {self.test.name}: ₹{self.price if self.price is not None else 'catalogue'}"
 
 
-class PartnerPackagePricing(models.Model):
+class PartnerPackagePricing(PartnerOfferingBase):
     """
-    Partner-specific package price and availability overrides.
+    One package on a partner's menu, with this partner's own code and prices.
+
+    Every price is optional: blank means "follow the catalogue", so a catalogue
+    price change flows through to every partner that hasn't overridden it.
     """
     partner = models.ForeignKey(
         DiagnosticPartner,
@@ -211,14 +294,22 @@ class PartnerPackagePricing(models.Model):
         on_delete=models.CASCADE,
         related_name='partner_pricings'
     )
-    price = models.DecimalField(max_digits=10, decimal_places=2)
-    is_available = models.BooleanField(default=True)
 
     class Meta:
         verbose_name = 'Partner Package Pricing'
         verbose_name_plural = 'Partner Package Pricings'
         unique_together = ('partner', 'package')
+        constraints = [
+            models.UniqueConstraint(
+                fields=['partner', 'code'],
+                condition=~models.Q(code=''),
+                name='uniq_partner_package_code',
+            ),
+        ]
+
+    @property
+    def item(self):
+        return self.package
 
     def __str__(self):
-        return f"{self.partner.centre_name} - {self.package.name}: ₹{self.price}"
-
+        return f"{self.partner.centre_name} - {self.package.name}: ₹{self.price if self.price is not None else 'catalogue'}"
