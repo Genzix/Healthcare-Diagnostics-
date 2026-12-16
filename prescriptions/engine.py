@@ -23,7 +23,7 @@ from diagnostics.models import DiagnosticTest
 
 from . import gemini
 from .matching import Matcher
-from medications.models import TIMING_LABELS, Medication, format_dose
+from medications.models import TIMING_LABELS, Medication, format_dose, local_today
 
 from .models import Prescription, PrescriptionItem, PrescriptionMedicine, TestAlias
 from .prompts import (
@@ -226,7 +226,7 @@ def _date(v):
         d = dt.date.fromisoformat(str(v or '').strip()[:10])
     except ValueError:
         return None
-    today = timezone.localdate()
+    today = local_today()
     return d if dt.date(today.year - 5, 1, 1) <= d <= today + timedelta(days=1) else None
 
 
@@ -429,7 +429,7 @@ def add_medicines(rx, medicine_ids):
     if len(found) != len(ids):
         raise PrescriptionError('Some medicines are not on this prescription.', code='invalid_selections')
 
-    today = timezone.localdate()
+    today = local_today()
     recent = rx.prescription_date and today - timedelta(days=3) <= rx.prescription_date <= today
     start = rx.prescription_date if recent else today
     out = []

@@ -21,6 +21,12 @@ TIMING_LABELS = {
 }
 
 
+def local_today():
+    """Today in the business time zone (patients are in India; settings.TIME_ZONE is UTC)."""
+    from partners.models import business_today
+    return business_today()
+
+
 def _choices(values):
     return [(v, v.replace('_', ' ').title()) for v in values]
 
@@ -67,6 +73,13 @@ class Medication(models.Model):
     prescription = models.ForeignKey('prescriptions.Prescription', on_delete=models.SET_NULL, null=True, blank=True,
                                      related_name='medications')
     stopped_at = models.DateTimeField(null=True, blank=True)
+
+    # Reminders (see medications/reminders.py). Times default to a suggestion from the patient's
+    # meal routine and this medicine's timing; reminder_times holds per-slot overrides {"MORNING": "07:45"}.
+    reminders_enabled = models.BooleanField(default=True)
+    reminder_times = models.JSONField(default=dict, blank=True)
+    refill_notified_at = models.DateTimeField(null=True, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -85,7 +98,7 @@ class Medication(models.Model):
         return '-'.join(format_dose(d) for d in doses)
 
     def is_active(self, today=None):
-        today = today or timezone.localdate()
+        today = today or local_today()
         return self.stopped_at is None and (self.end_date is None or self.end_date >= today)
 
     def due_slots(self, day):
@@ -101,7 +114,7 @@ class Medication(models.Model):
     def days_left(self, today=None):
         if not self.end_date:
             return None
-        today = today or timezone.localdate()
+        today = today or local_today()
         return max((self.end_date - max(today, self.start_date)).days + 1, 0)
 
     @staticmethod
@@ -119,3 +132,39 @@ class MedicationDose(models.Model):
     class Meta:
         ordering = ['-date', 'slot']
         constraints = [models.UniqueConstraint(fields=['medication', 'date', 'slot'], name='uniq_medication_dose')]
+
+
+class ReminderSettings(models.Model):
+    """The patient's routine; reminder times are suggested from it. One row per user, created on first change."""
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='medication_reminder_settings')
+    enabled = models.BooleanField(default=True)
+    breakfast_time = models.TimeField(default=dt.time(8, 30))
+    lunch_time = models.TimeField(default=dt.time(13, 30))
+    dinner_time = models.TimeField(default=dt.time(20, 30))
+    bedtime = models.TimeField(default=dt.time(22, 30))
+    follow_up = models.BooleanField(default=True, help_text='Nudge once more if a dose is still not ticked an hour later')
+    refill_alerts = models.BooleanField(default=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f'Reminder settings · user {self.user_id}'
+
+    @classmethod
+    def for_user(cls, user):
+        """Saved settings, or unsaved defaults (no row until the patient changes something)."""
+        return cls.objects.filter(user=user).first() or cls(user=user)
+
+
+class MedicationReminder(models.Model):
+    """One reminder sent for medicine x day x slot. The unique row is what makes sending idempotent."""
+    medication = models.ForeignKey(Medication, on_delete=models.CASCADE, related_name='reminders')
+    date = models.DateField()
+    slot = models.CharField(max_length=10)
+    due_at = models.DateTimeField()
+    sent_at = models.DateTimeField(default=timezone.now)
+    follow_up_sent_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-due_at']
+        constraints = [models.UniqueConstraint(fields=['medication', 'date', 'slot'], name='uniq_medication_reminder')]
+        indexes = [models.Index(fields=['follow_up_sent_at', 'due_at'])]

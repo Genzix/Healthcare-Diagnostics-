@@ -14,6 +14,8 @@ from rest_framework.test import APIClient
 
 from diagnostics.models import Category, DiagnosticTest
 
+from medications.models import local_today
+
 from . import engine, gemini
 from .matching import Matcher
 from .models import Prescription, PrescriptionItem, TestAlias
@@ -322,7 +324,7 @@ class MedicineTests(Base):
 
     def test_add_to_my_medicines(self):
         from django.utils import timezone
-        today = timezone.localdate().isoformat()
+        today = local_today().isoformat()
         rx, _ = self.read_with(reading(medicines=self.MEDS, date=today))
         ids = [m['id'] for m in rx['medicines'][:2]]
         url = f"/api/prescriptions/{rx['id']}/medicines/"
@@ -343,7 +345,7 @@ class MedicineTests(Base):
         from django.utils import timezone
         rx, _ = self.read_with(reading(medicines=self.MEDS, date='2026-01-05'))
         res = self.client.post(f"/api/prescriptions/{rx['id']}/medicines/", {'medicine_ids': [rx['medicines'][0]['id']]}, format='json')
-        self.assertEqual(res.json()['medications'][0]['start_date'], timezone.localdate().isoformat())
+        self.assertEqual(res.json()['medications'][0]['start_date'], local_today().isoformat())
 
     def test_add_rejects_bad_ids(self):
         rx, _ = self.read_with(reading(medicines=self.MEDS))

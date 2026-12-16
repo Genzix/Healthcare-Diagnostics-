@@ -455,6 +455,8 @@ class Notification(models.Model):
         ('DOCTOR_APPOINTMENT', 'Doctor Appointment'),
         ('AI_INSIGHT', 'AI Report Review'),
         ('DAILY_CHECKIN', 'Daily Check-in'),
+        ('MEDICINE_REMINDER', 'Medicine Reminder'),
+        ('MEDICINE_REFILL', 'Medicine Refill'),
     )
 
     PUSH_STATUS_CHOICES = (
