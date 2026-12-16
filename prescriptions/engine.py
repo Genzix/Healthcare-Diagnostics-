@@ -92,6 +92,11 @@ def create_from_upload(user, upload):
         if existing.status in (Prescription.FAILED, Prescription.DISABLED):
             existing.attempts = 0
             schedule(existing)
+        elif _stale_reading(existing):
+            # Read by an older prompt (e.g. before medicines were extracted): read it again rather
+            # than hand back the outdated result forever.
+            existing.attempts = 0
+            schedule(existing)
         return existing, False
 
     upload.seek(0)
@@ -103,6 +108,16 @@ def create_from_upload(user, upload):
     rx.save()
     schedule(rx)
     return rx, True
+
+
+def _stale_reading(rx):
+    """A finished, unconfirmed reading made by an older prompt, with nothing the patient acted on."""
+    return (
+        rx.status in (Prescription.READY, Prescription.NEEDS_REVIEW)
+        and rx.prompt_version != PROMPT_VERSION
+        and not rx.medicines.filter(added_medication__isnull=False).exists()
+        and not rx.items.filter(selected_test__isnull=False).exists()
+    )
 
 
 # ─────────────────────────────── run ───────────────────────────────
@@ -479,7 +494,14 @@ def _message(rx, items):
                 return (f'No tests are prescribed here. We found {n} medicine{"s" if n != 1 else ""} '
                         'you can add to your medicine list.')
             return 'No tests are prescribed here, so there is nothing to book. You can still search tests or talk to a doctor.'
-        return 'We could not find any tests on this prescription. Our team will check it.'
+        if rx.legibility == 'POOR':
+            return ('This is hard to read and we could not find any tests on it. '
+                    'A clearer photo will help; our team will check it too.')
+        n = rx.medicines.count()
+        if n:
+            return (f'No tests are prescribed here. We found {n} medicine{"s" if n != 1 else ""} '
+                    'you can add to your medicine list; please check them against the prescription.')
+        return 'We could not find any tests on this prescription, so there is nothing to book. Our team will check it too.'
     picked = sum(1 for i in items if i.preselected)
     if s == Prescription.READY:
         return f'We found {len(items)} test{"s" if len(items) != 1 else ""}. Please check them before adding to cart.'
