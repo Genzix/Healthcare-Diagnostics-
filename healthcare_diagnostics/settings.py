@@ -239,7 +239,9 @@ SIMPLE_JWT = {
 # OTP Settings
 OTP_EXPIRY_MINUTES = 5
 OTP_MAX_ATTEMPTS = 5
-OTP_RESEND_WAIT_SECONDS = 60
+# Abuse / SMS-cost protection. Keep these on in production; to unblock one number
+# use `python manage.py reset_otp_limit <phone>`. Set 0 (local dev only) to disable.
+OTP_RESEND_WAIT_SECONDS = int(os.getenv('OTP_RESEND_WAIT_SECONDS', '60'))
 OTP_MAX_SENDS_PER_PHONE_PER_HOUR = int(os.getenv('OTP_MAX_SENDS_PER_PHONE_PER_HOUR', '5'))
 
 # SMS gateway (accounts/sms.py). Credentials live in .env only — never commit them.
