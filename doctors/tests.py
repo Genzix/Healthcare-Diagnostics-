@@ -222,6 +222,31 @@ class AdminAndDoctorPortalTests(Base):
         self.assertEqual(res.status_code, 403)
         self.assertEqual(APIClient().get(f'/api/doctors/{doc.id}/').status_code, 404)
 
+    def test_doctor_on_existing_patient_account_stays_patient(self):
+        # Admin adds a doctor whose mobile is already a patient's login.
+        res = self.admin_create(phone=self.patient.phone_number, registration_number='APMC-88')
+        self.assertEqual(res.status_code, 201, res.data)
+        pw = res.data['login']['password']
+        self.assertTrue(pw)  # the OTP-only patient had no password, so one is issued
+
+        self.patient.refresh_from_db()
+        self.assertEqual(self.patient.role, 'PATIENT')  # patient login keeps landing in the patient app
+
+        # Same person can still open the doctor portal with the issued password ...
+        res = APIClient().post('/api/doctor/login/', {'phone_number': self.patient.phone_number, 'password': pw},
+                               format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertTrue(res.data['user']['is_doctor'])
+        # ... and keeps using patient features.
+        self.assertEqual(self.book().status_code, 201)
+
+        # Deleting the doctor profile leaves the patient account untouched.
+        self.client.force_authenticate(self.admin)
+        doc = Doctor.objects.get(registration_number='APMC-88')
+        self.assertEqual(self.client.delete(f'/api/admin/doctors/{doc.id}/').status_code, 200)
+        self.patient.refresh_from_db()
+        self.assertEqual(self.patient.role, 'PATIENT')
+
     def test_patient_cannot_use_doctor_portal(self):
         self.client.force_authenticate(self.patient)
         self.assertEqual(self.client.get('/api/doctor/me/').status_code, 403)

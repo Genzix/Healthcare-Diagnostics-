@@ -214,7 +214,6 @@ def create_user_account(phone_number: str, user_data: dict = None):
     first_name = user_data.get('first_name', '').strip()
     last_name = user_data.get('last_name', '').strip()
     email = user_data.get('email', '').strip() or None
-    role = user_data.get('role', 'PATIENT')
     password = user_data.get('password')
 
     # Look for existing user with this phone number (e.g. unverified account)
@@ -230,8 +229,8 @@ def create_user_account(phone_number: str, user_data: dict = None):
             user.last_name = last_name
         if email:
             user.email = email
-        if role:
-            user.role = role
+        # Never change an existing account's role here: verifying a phone number
+        # must not demote a doctor/partner/admin or promote a patient.
         if password:
             user.set_password(password)
         user.save()
@@ -241,7 +240,7 @@ def create_user_account(phone_number: str, user_data: dict = None):
             'first_name': first_name,
             'last_name': last_name,
             'email': email,
-            'role': role,
+            'role': 'PATIENT',  # self-registration only creates patients
             'is_phone_verified': True,
             'is_active': True,
         }

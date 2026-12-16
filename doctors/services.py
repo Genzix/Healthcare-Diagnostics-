@@ -400,8 +400,11 @@ def provision_doctor_login(doctor, password=None):
         if not user.has_usable_password():
             new_pw = password or generate_password()
             user.set_password(new_pw)
-        user.role = 'DOCTOR'
-        user.save()
+            user.save(update_fields=['password'])
+        # Keep the account's own role. This person already uses the app (usually
+        # as a patient); turning them into a DOCTOR would send their next patient
+        # login to the doctor portal. Doctor-portal access comes from the linked
+        # Doctor profile (see IsDoctor), not from user.role.
     else:
         phone = normalize_phone_number(doctor.phone)
         if phone and not phone.startswith('+'):

@@ -71,6 +71,21 @@ class AccountsRegistrationTests(TestCase):
         self.assertTrue(user.is_phone_verified)
         self.assertEqual(user.role, 'PATIENT')
 
+    def test_register_cannot_pick_a_privileged_role(self):
+        for role in ('ADMIN', 'DOCTOR', 'LAB_STAFF'):
+            res = self.client.post('/api/register/send-otp/', {
+                'phone_number': '+919999911111', 'first_name': 'Mallory', 'role': role,
+            }, format='json')
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, role)
+
+    def test_create_user_account_ignores_role_and_keeps_existing_role(self):
+        user, _ = create_user_account(self.test_phone, user_data={'first_name': 'Alice', 'role': 'ADMIN'})
+        self.assertEqual(user.role, 'PATIENT')
+        user.role = 'LAB_STAFF'
+        user.save(update_fields=['role'])
+        user, _ = create_user_account(self.test_phone, user_data={'role': 'PATIENT'})
+        self.assertEqual(user.role, 'LAB_STAFF')
+
     def test_api_send_otp_endpoint(self):
         url = '/api/register/send-otp/'
         payload = {

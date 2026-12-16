@@ -9,6 +9,9 @@ from .names import name_error, tidy_name
 
 User = get_user_model()
 
+# The only role a person can give themselves at sign-up.
+SELF_SERVICE_ROLES = (('PATIENT', 'Patient'),)
+
 
 class PersonNameMixin:
     """
@@ -45,8 +48,10 @@ class SendOTPRequestSerializer(PersonNameMixin, serializers.Serializer):
     first_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
     last_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
     email = serializers.EmailField(required=False, allow_null=True, allow_blank=True)
+    # Self-registration only ever creates patients. Doctor, lab-staff and admin
+    # accounts are provisioned by an admin; never trust a role from the client.
     role = serializers.ChoiceField(
-        choices=User.ROLE_CHOICES,
+        choices=SELF_SERVICE_ROLES,
         default='PATIENT',
         required=False
     )
@@ -79,8 +84,10 @@ class VerifyOTPRequestSerializer(PersonNameMixin, serializers.Serializer):
     last_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
     email = serializers.EmailField(required=False, allow_null=True, allow_blank=True)
     password = serializers.CharField(max_length=128, required=False, write_only=True)
+    # Self-registration only ever creates patients. Doctor, lab-staff and admin
+    # accounts are provisioned by an admin; never trust a role from the client.
     role = serializers.ChoiceField(
-        choices=User.ROLE_CHOICES,
+        choices=SELF_SERVICE_ROLES,
         default='PATIENT',
         required=False
     )
@@ -133,11 +140,18 @@ class UserSerializer(serializers.ModelSerializer):
 
     avatar_initial = serializers.SerializerMethodField()
     gender_display = serializers.SerializerMethodField()
+    # True when a doctor profile is linked to this account. The same person can be
+    # a patient and a doctor; the client uses this to offer the doctor portal.
+    is_doctor = serializers.SerializerMethodField()
     date_of_birth_display = serializers.SerializerMethodField()
     member_since = serializers.SerializerMethodField()
     saved_address = serializers.SerializerMethodField()
     loyalty_points = serializers.SerializerMethodField()
     loyalty_info = serializers.SerializerMethodField()
+
+    def get_is_doctor(self, obj):
+        from doctors.models import Doctor
+        return Doctor.objects.filter(user_id=obj.pk).exists()
 
     def get_avatar_initial(self, obj):
         name = obj.get_full_name() or obj.first_name or obj.email or obj.phone_number or 'H'
@@ -211,6 +225,7 @@ class UserSerializer(serializers.ModelSerializer):
             'guardian_phone',
             'guardian_consent_at',
             'role',
+            'is_doctor',
             'is_staff',
             'is_superuser',
             'is_phone_verified',
@@ -221,7 +236,7 @@ class UserSerializer(serializers.ModelSerializer):
             'loyalty_info',
         ]
         read_only_fields = [
-            'id', 'phone_number', 'role', 'is_staff', 'is_superuser',
+            'id', 'phone_number', 'role', 'is_doctor', 'is_staff', 'is_superuser',
             'is_phone_verified', 'date_joined', 'registered', 'member_since',
             'loyalty_points', 'loyalty_info'
         ]
