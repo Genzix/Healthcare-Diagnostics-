@@ -257,6 +257,11 @@ class DoctorAppointment(models.Model):
     completed_at = models.DateTimeField(null=True, blank=True)
     reschedule_count = models.PositiveSmallIntegerField(default=0)
 
+    # Second opinion: lab reports (and their AI review) the patient shares with this doctor.
+    # The doctor can open them from AI_DOCTOR_ACCESS_MINUTES_BEFORE the slot (default 10).
+    shared_bookings = models.ManyToManyField('bookings.Booking', blank=True, related_name='shared_with_appointments')
+    reports_prep_notified_at = models.DateTimeField(null=True, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

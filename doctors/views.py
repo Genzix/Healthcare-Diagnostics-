@@ -326,7 +326,7 @@ class DoctorSlotsView(APIView):
 # ═════════════════════════════════════════════════════════════════════
 
 def _patient_appts(user):
-    return A.objects.filter(patient=user).select_related('doctor').prefetch_related('doctor__specializations')
+    return A.objects.filter(patient=user).select_related('doctor').prefetch_related('doctor__specializations', 'shared_bookings__items')
 
 
 class PatientAppointmentListCreateView(APIView):

@@ -28,6 +28,7 @@ urlpatterns = [
     path('', include('partners.urls')),
     path('', include('bookings.urls')),
     path('', include('doctors.urls')),
+    path('', include('ai_insights.urls')),
 ]
 
 if settings.DEBUG or getattr(settings, 'SERVE_MEDIA_LOCAL', True):

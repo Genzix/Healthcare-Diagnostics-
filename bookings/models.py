@@ -453,6 +453,8 @@ class Notification(models.Model):
         ('REPORT_DOWNLOADED', 'Report Downloaded'),
         ('BOOKING_CANCELLED', 'Booking Cancelled'),
         ('DOCTOR_APPOINTMENT', 'Doctor Appointment'),
+        ('AI_INSIGHT', 'AI Report Review'),
+        ('DAILY_CHECKIN', 'Daily Check-in'),
     )
 
     PUSH_STATUS_CHOICES = (

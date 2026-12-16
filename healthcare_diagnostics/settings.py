@@ -65,6 +65,7 @@ INSTALLED_APPS = [
     'partners',
     'bookings',
     'doctors',
+    'ai_insights',
 ]
 
 AUTH_USER_MODEL = 'accounts.User'
@@ -187,6 +188,19 @@ BOOKING_LEAD_MINUTES = int(os.getenv('BOOKING_LEAD_MINUTES', '30'))
 # BOOKING_MAX_LABS_PER_ORDER labs when no single lab offers every test.
 LAB_MATCH_RADIUS_KM = float(os.getenv('LAB_MATCH_RADIUS_KM', '25'))
 BOOKING_MAX_LABS_PER_ORDER = int(os.getenv('BOOKING_MAX_LABS_PER_ORDER', '3'))
+
+# AI second opinion on lab reports + daily check-in (ai_insights). Without OPENAI_API_KEY the
+# report review reports "not available yet" and the daily check-in uses its built-in questions.
+OPENAI_API_KEY = os.getenv('OPENAI_API_KEY', '')
+OPENAI_MODEL = os.getenv('OPENAI_MODEL', 'gpt-4o-mini')          # must accept PDF input
+OPENAI_BASE_URL = os.getenv('OPENAI_BASE_URL', 'https://api.openai.com/v1')
+OPENAI_TIMEOUT = float(os.getenv('OPENAI_TIMEOUT', '90'))
+AI_INSIGHTS_ENABLED = os.getenv('AI_INSIGHTS_ENABLED', 'true').lower() in ('1', 'true', 'yes')
+AI_INSIGHTS_RUN_MODE = os.getenv('AI_INSIGHTS_RUN_MODE', 'thread')  # thread | sync | cron
+AI_MAX_ATTEMPTS = int(os.getenv('AI_MAX_ATTEMPTS', '3'))
+AI_MAX_REVISIONS = int(os.getenv('AI_MAX_REVISIONS', '4'))
+AI_DOCTOR_ACCESS_MINUTES_BEFORE = int(os.getenv('AI_DOCTOR_ACCESS_MINUTES_BEFORE', '10'))
+AI_DOCTOR_ACCESS_HOURS_AFTER = int(os.getenv('AI_DOCTOR_ACCESS_HOURS_AFTER', '24'))
 # Patients can cancel / reschedule a doctor appointment until this long before it starts.
 DOCTOR_CANCEL_CUTOFF_MINUTES = int(os.getenv('DOCTOR_CANCEL_CUTOFF_MINUTES', '60'))
 

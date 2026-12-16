@@ -91,7 +91,31 @@ def _check_patient_clash(patient, family_member, day, start, end, doctor, exclud
         )
 
 
-def book_appointment(patient, *, doctor_id, date, start_time, mode, family_member_id=None, reason=''):
+def shareable_reports(patient, family_member, booking_ids):
+    """
+    The patient's released, viewable reports for the person being seen (self or that family
+    member). Raises AppointmentError for anything else, so a report can't be shared by id-guessing.
+    """
+    from bookings.models import Booking
+    from bookings.services import is_report_visible_to_patient
+    ids = list(dict.fromkeys(int(i) for i in booking_ids or []))
+    if not ids:
+        return []
+    if len(ids) > 10:
+        raise AppointmentError("You can share up to 10 reports with a doctor.")
+    rows = Booking.objects.filter(pk__in=ids, user=patient).prefetch_related('items')
+    if family_member:
+        rows = rows.filter(patient_type='FAMILY_MEMBER', family_member=family_member)
+    else:
+        rows = rows.filter(patient_type='SELF')
+    rows = [b for b in rows if b.report_file and is_report_visible_to_patient(b)]
+    if len(rows) != len(ids):
+        raise AppointmentError("Some reports can't be shared: share only released reports of the person being seen.",
+                               code='report_not_shareable')
+    return rows
+
+
+def book_appointment(patient, *, doctor_id, date, start_time, mode, family_member_id=None, reason='', booking_ids=None):
     from accounts.models import FamilyMember
 
     mode = (mode or '').upper()
@@ -100,6 +124,7 @@ def book_appointment(patient, *, doctor_id, date, start_time, mode, family_membe
         family_member = FamilyMember.objects.filter(pk=family_member_id, user=patient).first()
         if not family_member:
             raise AppointmentError("Family member not found on your account.", status=404)
+    reports = shareable_reports(patient, family_member, booking_ids)
 
     with transaction.atomic():
         doctor = Doctor.objects.select_for_update().filter(pk=doctor_id).first()
@@ -137,6 +162,8 @@ def book_appointment(patient, *, doctor_id, date, start_time, mode, family_membe
                     fee=doctor.fee_for(mode),
                     reason=(reason or '').strip()[:2000],
                 )
+                if reports:
+                    appt.shared_bookings.set(reports)
         except IntegrityError:
             raise AppointmentError(
                 "Sorry, that slot was just booked by someone else. Please pick another time.",
@@ -145,8 +172,9 @@ def book_appointment(patient, *, doctor_id, date, start_time, mode, family_membe
 
     _notify(patient, "Appointment confirmed",
             f"Your {appt.get_mode_display().lower()} with {doctor.display_name} is booked for {_when(appt)}. Ref {appt.reference}.")
+    shared = f" {len(reports)} lab report{'s' if len(reports) != 1 else ''} shared — they open 10 minutes before the slot." if reports else ''
     _notify(doctor.user, "New appointment",
-            f"{appt.patient_name} booked a {appt.get_mode_display().lower()} on {_when(appt)}.")
+            f"{appt.patient_name} booked a {appt.get_mode_display().lower()} on {_when(appt)}.{shared}")
     return appt
 
 

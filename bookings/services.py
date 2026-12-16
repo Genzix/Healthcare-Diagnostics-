@@ -232,6 +232,11 @@ def transition_booking(
     if step.notify_type:
         notify(locked.user, step.notify_type, step.notify_title, _patient_message(step, locked), booking=locked, push=step.push)
 
+    if target in (wf.REPORT_READY,):
+        # AI second opinion (consent-gated, never blocks or fails the release).
+        from ai_insights.engine import on_report_released
+        transaction.on_commit(lambda pk=locked.pk: on_report_released(pk))
+
     return _sync(booking, locked)
 
 
@@ -1601,4 +1606,6 @@ def process_balance_payment(booking: Booking, payment_mode='ONLINE', gateway_tra
         notify(locked.user, 'REPORT_READY', 'Your report is unlocked',
                f"Thanks for your payment. Your report for booking {locked.booking_id} is now available to view and download.",
                booking=locked, push=True)
+        from ai_insights.engine import on_report_released
+        transaction.on_commit(lambda pk=locked.pk: on_report_released(pk))
     return payment, None

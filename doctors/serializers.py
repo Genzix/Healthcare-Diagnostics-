@@ -327,6 +327,8 @@ class BookAppointmentSerializer(serializers.Serializer):
     mode = serializers.ChoiceField(choices=['VIDEO', 'CLINIC'])
     family_member_id = serializers.IntegerField(required=False, allow_null=True)
     reason = serializers.CharField(required=False, allow_blank=True, max_length=2000)
+    # Lab reports (booking pks) to share for a second opinion.
+    booking_ids = serializers.ListField(child=serializers.IntegerField(min_value=1), required=False, default=list, max_length=10)
 
 
 class RescheduleSerializer(serializers.Serializer):
@@ -349,7 +351,14 @@ class AppointmentSerializer(serializers.ModelSerializer):
             'id', 'reference', 'doctor', 'patient_name', 'family_member', 'date', 'start_time', 'end_time',
             'start_label', 'mode', 'fee', 'payment_status', 'reason', 'status', 'meeting_link',
             'cancelled_by', 'cancellation_reason', 'reschedule_count', 'can_cancel', 'can_reschedule', 'created_at',
+            'shared_reports',
         ]
+
+    shared_reports = serializers.SerializerMethodField()
+
+    def get_shared_reports(self, obj):
+        return [{'id': b.pk, 'booking_id': b.booking_id, 'items': [i.item_name for i in b.items.all()]}
+                for b in obj.shared_bookings.all()]
 
     def get_doctor(self, obj):
         d = obj.doctor
@@ -391,9 +400,14 @@ class DoctorAppointmentSerializer(serializers.ModelSerializer):
             'patient_name', 'patient_phone', 'patient_gender', 'patient_age',
             'date', 'start_time', 'end_time', 'start_label', 'mode', 'fee', 'payment_status',
             'reason', 'doctor_notes', 'meeting_link', 'status', 'cancelled_by', 'cancellation_reason',
-            'cancelled_at', 'completed_at', 'reschedule_count', 'created_at', 'updated_at',
+            'cancelled_at', 'completed_at', 'reschedule_count', 'created_at', 'updated_at', 'shared_report_count',
         ]
         read_only_fields = [f for f in fields if f not in ('doctor_notes', 'meeting_link', 'payment_status')]
+
+    shared_report_count = serializers.SerializerMethodField()
+
+    def get_shared_report_count(self, obj):
+        return obj.shared_bookings.count()
 
     def get_start_label(self, obj):
         return _label(obj.start_time)
