@@ -9,6 +9,7 @@ urlpatterns = [
     path('api/prescriptions/<int:pk>/', v.PrescriptionDetailView.as_view(), name='detail'),
     path('api/prescriptions/<int:pk>/retry/', v.PrescriptionRetryView.as_view(), name='retry'),
     path('api/prescriptions/<int:pk>/confirm/', v.PrescriptionConfirmView.as_view(), name='confirm'),
+    path('api/prescriptions/<int:pk>/medicines/', v.PrescriptionMedicinesView.as_view(), name='medicines'),
     path('api/prescriptions/<int:pk>/file/', v.PrescriptionFileView.as_view(), name='file'),
     # Admin review queue
     path('api/admin/prescriptions/', v.AdminPrescriptionListView.as_view(), name='admin_list'),

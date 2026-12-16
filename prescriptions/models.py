@@ -125,3 +125,32 @@ class TestAlias(models.Model):
 
     def __str__(self):
         return f"{self.alias_text} -> {self.test_id}"
+
+
+class PrescriptionMedicine(models.Model):
+    """One medicine the AI read off the prescription. Becomes a Medication only when the patient adds it."""
+
+    prescription = models.ForeignKey(Prescription, on_delete=models.CASCADE, related_name='medicines')
+    position = models.PositiveSmallIntegerField(default=0)
+    raw_text = models.CharField(max_length=200)
+    name = models.CharField(max_length=120)
+    generic_name = models.CharField(max_length=120, blank=True)
+    form = models.CharField(max_length=12, default='OTHER')
+    strength = models.CharField(max_length=40, blank=True)
+    dose_morning = models.DecimalField(max_digits=4, decimal_places=2, null=True, blank=True)
+    dose_afternoon = models.DecimalField(max_digits=4, decimal_places=2, null=True, blank=True)
+    dose_night = models.DecimalField(max_digits=4, decimal_places=2, null=True, blank=True)
+    frequency = models.CharField(max_length=12, default='DAILY')
+    timing = models.CharField(max_length=16, default='UNKNOWN')
+    instructions = models.CharField(max_length=200, blank=True)
+    duration_days = models.PositiveSmallIntegerField(null=True, blank=True)
+    quantity = models.PositiveSmallIntegerField(null=True, blank=True)
+    read_confidence = models.FloatField(default=0)
+    added_medication = models.ForeignKey('medications.Medication', on_delete=models.SET_NULL, null=True, blank=True,
+                                         related_name='+', help_text="Set once the patient adds it to their medicines")
+
+    class Meta:
+        ordering = ['position', 'id']
+
+    def __str__(self):
+        return f"{self.raw_text} -> {self.name}"

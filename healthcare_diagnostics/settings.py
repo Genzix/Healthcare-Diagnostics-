@@ -67,6 +67,7 @@ INSTALLED_APPS = [
     'doctors',
     'ai_insights',
     'prescriptions',
+    'medications',
 ]
 
 AUTH_USER_MODEL = 'accounts.User'

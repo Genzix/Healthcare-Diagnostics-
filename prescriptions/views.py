@@ -35,7 +35,7 @@ class UploadThrottle(UserRateThrottle):
 
 
 def _mine(request, pk):
-    return get_object_or_404(Prescription.objects.prefetch_related('items'), pk=pk, user=request.user)
+    return get_object_or_404(Prescription.objects.prefetch_related('items', 'medicines'), pk=pk, user=request.user)
 
 
 def _file_response(rx):
@@ -59,7 +59,7 @@ class PrescriptionListCreateView(APIView):
         return [UploadThrottle()] if self.request.method == 'POST' else []
 
     def get(self, request):
-        qs = Prescription.objects.filter(user=request.user).prefetch_related('items')[:20]
+        qs = Prescription.objects.filter(user=request.user).prefetch_related('items', 'medicines')[:20]
         return Response({'success': True, 'ai_available': gemini.is_configured(),
                          'prescriptions': [engine.payload(rx) for rx in qs]})
 
@@ -129,6 +129,24 @@ class PrescriptionConfirmView(APIView):
         })
 
 
+class PrescriptionMedicinesView(APIView):
+    """
+    POST /api/prescriptions/<id>/medicines/  {"medicine_ids": [3, 4]}
+    -> the patient's new Medication rows ("My medicines"); adding the same one twice is a no-op.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        from medications.views import payload as medication_payload
+        rx = _mine(request, pk)
+        try:
+            meds = engine.add_medicines(rx, request.data.get('medicine_ids'))
+        except engine.PrescriptionError as exc:
+            return _err(exc)
+        return Response({'success': True, 'medications': [medication_payload(m) for m in meds],
+                         'prescription': engine.payload(_mine(request, pk))})
+
+
 class PrescriptionFileView(APIView):
     """GET /api/prescriptions/<id>/file/   the original upload."""
     permission_classes = [IsAuthenticated]
@@ -140,7 +158,7 @@ class PrescriptionFileView(APIView):
 # ─────────────────────────────── admin review ───────────────────────────────
 
 def _admin_rx(pk):
-    return get_object_or_404(Prescription.objects.select_related('user').prefetch_related('items'), pk=pk)
+    return get_object_or_404(Prescription.objects.select_related('user').prefetch_related('items', 'medicines'), pk=pk)
 
 
 class AdminPrescriptionListView(APIView):
@@ -149,7 +167,7 @@ class AdminPrescriptionListView(APIView):
 
     def get(self, request):
         st = (request.query_params.get('status') or Prescription.NEEDS_REVIEW).upper()
-        qs = Prescription.objects.select_related('user').prefetch_related('items')
+        qs = Prescription.objects.select_related('user').prefetch_related('items', 'medicines')
         if st != 'ALL':
             qs = qs.filter(status=st)
         qs = qs.order_by('created_at' if st == Prescription.NEEDS_REVIEW else '-created_at')[:100]

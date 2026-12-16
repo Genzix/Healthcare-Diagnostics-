@@ -30,6 +30,7 @@ urlpatterns = [
     path('', include('doctors.urls')),
     path('', include('ai_insights.urls')),
     path('', include('prescriptions.urls')),
+    path('', include('medications.urls')),
 ]
 
 if settings.DEBUG or getattr(settings, 'SERVE_MEDIA_LOCAL', True):

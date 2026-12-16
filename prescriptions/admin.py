@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Prescription, PrescriptionItem, TestAlias
+from .models import Prescription, PrescriptionItem, PrescriptionMedicine, TestAlias
 
 
 class PrescriptionItemInline(admin.TabularInline):
@@ -10,13 +10,21 @@ class PrescriptionItemInline(admin.TabularInline):
     raw_id_fields = ('matched_test', 'selected_test')
 
 
+class PrescriptionMedicineInline(admin.TabularInline):
+    model = PrescriptionMedicine
+    extra = 0
+    fields = ('raw_text', 'name', 'strength', 'dose_morning', 'dose_afternoon', 'dose_night', 'frequency', 'timing',
+              'duration_days', 'read_confidence', 'added_medication')
+    raw_id_fields = ('added_medication',)
+
+
 @admin.register(Prescription)
 class PrescriptionAdmin(admin.ModelAdmin):
     list_display = ('id', 'user', 'status', 'is_prescription', 'legibility', 'attempts', 'last_error', 'created_at', 'confirmed_at')
     list_filter = ('status', 'legibility', 'is_prescription')
     search_fields = ('user__phone_number', 'file_sha256')
     readonly_fields = ('file_sha256', 'usage', 'model_name', 'prompt_version', 'created_at', 'updated_at')
-    inlines = [PrescriptionItemInline]
+    inlines = [PrescriptionItemInline, PrescriptionMedicineInline]
 
 
 @admin.register(TestAlias)

@@ -5,6 +5,7 @@ from decimal import Decimal
 from unittest import mock
 
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.test import TestCase, override_settings
@@ -31,12 +32,19 @@ def upload(data=None, name='rx.jpg'):
     return SimpleUploadedFile(name, data if data is not None else jpeg(), content_type='image/jpeg')
 
 
-def reading(*tests, is_rx=True, legibility='GOOD'):
+def reading(*tests, is_rx=True, legibility='GOOD', medicines=(), date='2026-12-10'):
     return {
-        'is_prescription': is_rx, 'legibility': legibility, 'prescription_date': '2026-12-10', 'note': None,
+        'is_prescription': is_rx, 'legibility': legibility, 'prescription_date': date, 'note': None,
         'tests': [{'raw_text': raw, 'name': name, 'alt_names': alts, 'kind': 'LAB', 'confidence': conf}
                   for raw, name, alts, conf in tests],
+        'medicines': list(medicines),
     }
+
+
+def medicine(name, morning=None, afternoon=None, night=None, conf=0.95, **kw):
+    return {'raw_text': f'T {name}', 'name': name, 'generic_name': None, 'form': 'TABLET', 'strength': None,
+            'morning': morning, 'afternoon': afternoon, 'night': night, 'frequency': 'DAILY', 'timing': 'AFTER_FOOD',
+            'instructions': None, 'duration_days': None, 'quantity': None, 'confidence': conf, **kw}
 
 
 def fake_gemini(*responses):
@@ -60,6 +68,7 @@ class Base(TestCase):
         shutil.rmtree(MEDIA, ignore_errors=True)
 
     def setUp(self):
+        cache.clear()   # upload throttle counters
         self.client = APIClient()
         self.user = User.objects.create_user(phone_number='+919811100011', first_name='Asha', gender='FEMALE',
                                              date_of_birth='1990-01-01', is_phone_verified=True)
@@ -191,6 +200,13 @@ class ReadingTests(Base):
         self.assertEqual(rx['preselected_test_ids'], [])
         self.assertIn('our team', rx['message'])
 
+    def test_clear_prescription_without_tests_is_ready_not_reviewed(self):
+        rx, _ = self.read_with(reading())
+        self.assertEqual(rx['status'], 'READY')
+        self.assertIn('No tests are prescribed', rx['message'])
+        rx, _ = self.read_with(reading(legibility='PARTIAL'), data=jpeg(color='blue'))
+        self.assertEqual(rx['status'], 'NEEDS_REVIEW')
+
     def test_not_a_prescription(self):
         rx, _ = self.read_with(reading(('CBC', 'CBC', [], 0.9), is_rx=False))
         self.assertEqual(rx['status'], 'NEEDS_REVIEW')
@@ -266,6 +282,75 @@ class ConfirmTests(Base):
     def test_delete(self):
         self.assertEqual(self.client.delete(f"/api/prescriptions/{self.rx['id']}/").status_code, 204)
         self.assertFalse(Prescription.objects.filter(pk=self.rx['id']).exists())
+
+
+class MedicineTests(Base):
+    MEDS = [
+        medicine('Dolo 650', 1, 0, 1, strength='650 mg', duration_days=5, quantity=10),
+        medicine('Pan 40', 1, None, None, timing='BEFORE_FOOD'),
+        medicine('Vit D 60K', None, None, None, frequency='WEEKLY', form='CAPSULE', quantity=2),
+        medicine('Shelcal', 0.5, 0, 0.5, conf=0.6),
+    ]
+
+    def test_medicines_only_prescription(self):
+        rx, _ = self.read_with(reading(medicines=self.MEDS))
+        self.assertEqual(rx['status'], 'READY')
+        self.assertIn('4 medicines', rx['message'])
+        meds = {m['name']: m for m in rx['medicines']}
+        self.assertEqual(meds['Dolo 650']['dose_pattern'], '1-0-1')
+        self.assertEqual(meds['Shelcal']['dose_pattern'], '½-0-½')
+        self.assertIsNone(meds['Vit D 60K']['dose_pattern'])
+        self.assertFalse(meds['Dolo 650']['needs_check'])
+        self.assertTrue(meds['Shelcal']['needs_check'])      # low confidence
+        self.assertTrue(meds['Vit D 60K']['needs_check'])    # no dose written
+
+    def test_sanitises_medicines(self):
+        bad = [medicine('A', 99, -1, 'x'), medicine('a'), 'junk', medicine('', raw_text=''),
+               medicine('B', 0.3, 0, 0, form='LASER', frequency='HOURLY', duration_days=-3, quantity=10**6)]
+        rx, _ = self.read_with(reading(medicines=bad))
+        meds = {m['name']: m for m in rx['medicines']}
+        self.assertEqual(sorted(meds), ['A', 'B'])
+        self.assertIsNone(meds['A']['dose_pattern'])          # all doses implausible -> none written
+        self.assertEqual(meds['B']['dose']['morning'], 0.25)  # rounded to a quarter
+        self.assertEqual((meds['B']['form'], meds['B']['frequency']), ('OTHER', 'DAILY'))
+        self.assertIsNone(meds['B']['duration_days'])
+        self.assertIsNone(meds['B']['quantity'])
+
+    def test_receipt_medicines_are_dropped(self):
+        rx, _ = self.read_with(reading(is_rx=False, medicines=self.MEDS))
+        self.assertEqual(rx['medicines'], [])
+
+    def test_add_to_my_medicines(self):
+        from django.utils import timezone
+        today = timezone.localdate().isoformat()
+        rx, _ = self.read_with(reading(medicines=self.MEDS, date=today))
+        ids = [m['id'] for m in rx['medicines'][:2]]
+        url = f"/api/prescriptions/{rx['id']}/medicines/"
+        res = self.client.post(url, {'medicine_ids': ids}, format='json')
+        self.assertEqual(res.status_code, 200, res.content)
+        dolo = res.json()['medications'][0]
+        self.assertEqual((dolo['name'], dolo['dose_pattern'], dolo['source']), ('Dolo 650', '1-0-1', 'PRESCRIPTION'))
+        self.assertEqual(dolo['start_date'], today)
+        self.assertEqual(dolo['days_left'], 5)
+        self.assertEqual([t['slot'] for t in dolo['today']], ['MORNING', 'NIGHT'])
+        self.assertEqual(res.json()['prescription']['medicines'][0]['added_medication_id'], dolo['id'])
+
+        again = self.client.post(url, {'medicine_ids': ids}, format='json').json()
+        self.assertEqual([m['id'] for m in again['medications']], [m['id'] for m in res.json()['medications']])
+        self.assertEqual(self.client.get('/api/medications/').json()['medications'].__len__(), 2)
+
+    def test_old_prescription_starts_today(self):
+        from django.utils import timezone
+        rx, _ = self.read_with(reading(medicines=self.MEDS, date='2026-01-05'))
+        res = self.client.post(f"/api/prescriptions/{rx['id']}/medicines/", {'medicine_ids': [rx['medicines'][0]['id']]}, format='json')
+        self.assertEqual(res.json()['medications'][0]['start_date'], timezone.localdate().isoformat())
+
+    def test_add_rejects_bad_ids(self):
+        rx, _ = self.read_with(reading(medicines=self.MEDS))
+        url = f"/api/prescriptions/{rx['id']}/medicines/"
+        for body, code in [({'medicine_ids': []}, 'nothing_selected'), ({'medicine_ids': [999999]}, 'invalid_selections'),
+                           ({'medicine_ids': ['x']}, 'invalid_selections'), ({}, 'nothing_selected')]:
+            self.assertEqual(self.client.post(url, body, format='json').json()['code'], code, body)
 
 
 class AdminReviewTests(Base):

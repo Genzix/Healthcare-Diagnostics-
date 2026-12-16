@@ -12,6 +12,7 @@ import io
 import logging
 import threading
 from datetime import timedelta
+from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
 from django.db import close_old_connections, transaction
@@ -22,8 +23,12 @@ from diagnostics.models import DiagnosticTest
 
 from . import gemini
 from .matching import Matcher
-from .models import Prescription, PrescriptionItem, TestAlias
-from .prompts import KINDS, LEGIBILITY, PROMPT_VERSION, SCHEMA, SYSTEM, USER_TEXT
+from medications.models import TIMING_LABELS, Medication, format_dose
+
+from .models import Prescription, PrescriptionItem, PrescriptionMedicine, TestAlias
+from .prompts import (
+    FORMS, FREQUENCIES, KINDS, LEGIBILITY, PROMPT_VERSION, SCHEMA, SYSTEM, TIMINGS, USER_TEXT,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +40,8 @@ MAX_ITEMS = 30
 CONFIDENT_MATCHES = (PrescriptionItem.MATCH_ALIAS, PrescriptionItem.MATCH_EXACT,
                      PrescriptionItem.MATCH_SHORTHAND, PrescriptionItem.MATCH_MANUAL)
 IMAGE_TYPES = ('image/jpeg', 'image/png', 'image/webp')
+MEDICINE_SURE = 0.8      # below this, or with no dose written, the patient is asked to check it
+DOSE_SLOTS = ('morning', 'afternoon', 'night')
 
 
 class PrescriptionError(Exception):
@@ -235,7 +242,62 @@ def sanitize(raw):
     return {
         'is_prescription': is_rx, 'legibility': legibility, 'prescription_date': _date(raw.get('prescription_date')),
         'note': _str(raw.get('note'), 300), 'tests': tests,
+        'medicines': sanitize_medicines(raw.get('medicines') if is_rx else None),
     }
+
+
+def _conf(v):
+    try:
+        return round(min(max(float(v), 0.0), 1.0), 2)
+    except (TypeError, ValueError):
+        return 0.5
+
+
+def _dose(v):
+    """Units per time of day, rounded to a quarter tablet; None if absent or implausible."""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        d = Decimal(str(v))
+    except InvalidOperation:
+        return None
+    if not d.is_finite() or d < 0 or d > 10:
+        return None
+    return ((d * 4).to_integral_value() / 4).quantize(Decimal('0.01'))
+
+
+def _int(v, lo, hi):
+    try:
+        i = int(v)
+    except (TypeError, ValueError):
+        return None
+    return i if lo <= i <= hi else None
+
+
+def sanitize_medicines(raw_meds):
+    meds, seen = [], set()
+    for m in (raw_meds if isinstance(raw_meds, list) else [])[:MAX_ITEMS]:
+        if not isinstance(m, dict):
+            continue
+        raw_text = _str(m.get('raw_text'), 200)
+        name = _str(m.get('name'), 120) or raw_text[:120]
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        doses = {k: _dose(m.get(k)) for k in DOSE_SLOTS}
+        if not any(doses.values()):
+            doses = dict.fromkeys(DOSE_SLOTS)          # "0-0-0" means nothing was written
+        meds.append({
+            'raw_text': raw_text or name, 'name': name, 'generic_name': _str(m.get('generic_name'), 120),
+            'form': m.get('form') if m.get('form') in FORMS else 'OTHER', 'strength': _str(m.get('strength'), 40),
+            **{f'dose_{k}': v for k, v in doses.items()},
+            'frequency': m.get('frequency') if m.get('frequency') in FREQUENCIES else 'DAILY',
+            'timing': m.get('timing') if m.get('timing') in TIMINGS else 'UNKNOWN',
+            'instructions': _str(m.get('instructions'), 200),
+            'duration_days': _int(m.get('duration_days'), 1, 3650), 'quantity': _int(m.get('quantity'), 1, 1000),
+            'read_confidence': _conf(m.get('confidence')),
+        })
+    return meds
 
 
 def apply_result(rx, result, meta):
@@ -252,8 +314,15 @@ def apply_result(rx, result, meta):
             preselected=bool(m.test_id) and m.match_type in CONFIDENT_MATCHES and t['read_confidence'] >= min_conf,
         ))
     PrescriptionItem.objects.bulk_create(items)
+    rx.medicines.all().delete()
+    PrescriptionMedicine.objects.bulk_create(
+        PrescriptionMedicine(prescription=rx, position=pos, **m) for pos, m in enumerate(result.get('medicines', [])))
 
-    clean = result['is_prescription'] and items and result['legibility'] != 'POOR' and all(i.preselected for i in items)
+    if items:
+        clean = result['is_prescription'] and result['legibility'] != 'POOR' and all(i.preselected for i in items)
+    else:
+        # A clearly read prescription that orders no tests (medicines only) is a result, not a review case.
+        clean = result['is_prescription'] and result['legibility'] == 'GOOD'
     _set(
         rx, status=Prescription.READY if clean else Prescription.NEEDS_REVIEW,
         is_prescription=result['is_prescription'], legibility=result['legibility'],
@@ -328,6 +397,46 @@ def admin_set_item(item, test_id, *, remember=False, admin=None):
     return item
 
 
+def add_medicines(rx, medicine_ids):
+    """
+    The patient ticked these medicines: copy them to their medicine list (once each). The course starts
+    on the prescription date when it is recent, else today (an old slip is usually being started now).
+    """
+    if rx.status not in Prescription.CONFIRMABLE:
+        raise PrescriptionError('This prescription is not ready yet.', code='not_ready', status=409)
+    if not isinstance(medicine_ids, list) or not medicine_ids:
+        raise PrescriptionError('Select at least one medicine.', code='nothing_selected')
+    try:
+        ids = list(dict.fromkeys(int(i) for i in medicine_ids))
+    except (TypeError, ValueError):
+        raise PrescriptionError('medicine_ids must be numbers.', code='invalid_selections')
+    found = {m.id: m for m in rx.medicines.select_related('added_medication').filter(id__in=ids)}
+    if len(found) != len(ids):
+        raise PrescriptionError('Some medicines are not on this prescription.', code='invalid_selections')
+
+    today = timezone.localdate()
+    recent = rx.prescription_date and today - timedelta(days=3) <= rx.prescription_date <= today
+    start = rx.prescription_date if recent else today
+    out = []
+    with transaction.atomic():
+        for mid in ids:
+            pm = found[mid]
+            if pm.added_medication is not None:      # already added: don't duplicate
+                out.append(pm.added_medication)
+                continue
+            med = Medication.objects.create(
+                user=rx.user, name=pm.name, generic_name=pm.generic_name, form=pm.form, strength=pm.strength,
+                dose_morning=pm.dose_morning, dose_afternoon=pm.dose_afternoon, dose_night=pm.dose_night,
+                frequency=pm.frequency, timing=pm.timing, instructions=pm.instructions,
+                start_date=start, end_date=Medication.end_for(start, pm.duration_days), quantity=pm.quantity,
+                source=Medication.SOURCE_PRESCRIPTION, prescription=rx,
+            )
+            pm.added_medication = med
+            pm.save(update_fields=['added_medication'])
+            out.append(med)
+    return out
+
+
 def mark_reviewed(rx, admin):
     fields = {'reviewed_by': admin, 'reviewed_at': timezone.now()}
     if rx.status == Prescription.NEEDS_REVIEW:
@@ -364,6 +473,12 @@ def _message(rx, items):
     if rx.is_prescription is False:
         return 'This does not look like a prescription. Please upload a clear photo of it.'
     if not items:
+        if s == Prescription.READY:
+            n = rx.medicines.count()
+            if n:
+                return (f'No tests are prescribed here. We found {n} medicine{"s" if n != 1 else ""} '
+                        'you can add to your medicine list.')
+            return 'No tests are prescribed here, so there is nothing to book. You can still search tests or talk to a doctor.'
         return 'We could not find any tests on this prescription. Our team will check it.'
     picked = sum(1 for i in items if i.preselected)
     if s == Prescription.READY:
@@ -398,6 +513,7 @@ def payload(rx, audience='PATIENT'):
         'file_name': rx.original_name, 'content_type': rx.content_type,
         'items': out_items,
         'preselected_test_ids': list(dict.fromkeys(i['test']['id'] for i in out_items if i['preselected'])),
+        'medicines': [medicine_payload(m) for m in rx.medicines.all()],
         'created_at': rx.created_at, 'processed_at': rx.processed_at, 'confirmed_at': rx.confirmed_at,
         'disclaimer': DISCLAIMER,
     }
@@ -411,3 +527,18 @@ def payload(rx, audience='PATIENT'):
         for raw, item in zip(items, out_items):
             item['alt_names'] = raw.alt_names
     return data
+
+
+def medicine_payload(m):
+    doses = {k: getattr(m, f'dose_{k}') for k in DOSE_SLOTS}
+    has_dose = any(v is not None for v in doses.values())
+    return {
+        'id': m.id, 'raw_text': m.raw_text, 'name': m.name, 'generic_name': m.generic_name or None, 'form': m.form,
+        'strength': m.strength or None, 'dose': {k: float(v) if v is not None else None for k, v in doses.items()},
+        'dose_pattern': '-'.join(format_dose(v) for v in doses.values()) if has_dose else None,
+        'frequency': m.frequency, 'timing': m.timing, 'timing_label': TIMING_LABELS.get(m.timing, ''),
+        'instructions': m.instructions or None, 'duration_days': m.duration_days, 'quantity': m.quantity,
+        'read_confidence': m.read_confidence,
+        'needs_check': m.read_confidence < MEDICINE_SURE or not has_dose,
+        'added_medication_id': m.added_medication_id,
+    }
