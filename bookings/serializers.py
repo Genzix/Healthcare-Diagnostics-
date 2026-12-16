@@ -21,12 +21,21 @@ def group_members(obj, context):
     cache = context.setdefault('_group_members', {}) if context is not None else {}
     if obj.group_ref not in cache:
         rows = Booking.objects.filter(group_ref=obj.group_ref, user_id=obj.user_id).order_by('pk').values(
-            'id', 'booking_id', 'patient_name', 'patient_type', 'booking_status',
+            'id', 'booking_id', 'patient_name', 'patient_type', 'booking_status', 'partner_id', 'partner__centre_name',
         )
         cache[obj.group_ref] = [
-            {**r, 'status_label': wf.LABELS.get(r['booking_status'], r['booking_status'])} for r in rows
+            {
+                **{k: v for k, v in r.items() if k != 'partner__centre_name'},
+                'partner_name': r['partner__centre_name'],
+                'status_label': wf.LABELS.get(r['booking_status'], r['booking_status']),
+            }
+            for r in rows
         ]
-    return cache[obj.group_ref]
+    members = cache[obj.group_ref]
+    if (context or {}).get('audience', wf.PATIENT) == wf.PARTNER:
+        # A lab on a split order sees only its own bookings, never the other labs'.
+        members = [m for m in members if m['partner_id'] == obj.partner_id]
+    return members
 
 
 def _money(value):
@@ -44,20 +53,59 @@ def group_summary(bookings, user=None):
         return sum((getattr(b, field) for b in rows), Decimal('0.00'))
 
     plans = {b.payment_plan for b in live}
+    by_lab = {}
+    for b in bookings:
+        by_lab.setdefault(b.partner_id, []).append(b)
+    multi_lab = len(by_lab) > 1
+
     pay_later = None
     if pending:
-        ok, reason = pay_at_collection_eligibility(lead.partner, total(pending, 'total_amount'), user)
-        pay_later = {'available': ok, 'reason': reason}
+        pay_later = {'available': True, 'reason': ''}
+        for rows in by_lab.values():
+            mine = [b for b in rows if b.booking_status == wf.AWAITING_ADVANCE_PAYMENT]
+            if not mine:
+                continue
+            ok, reason = pay_at_collection_eligibility(mine[0].partner, total(mine, 'total_amount'), user)
+            if not ok:
+                pay_later = {'available': False, 'reason': f"{mine[0].partner.centre_name}: {reason}" if multi_lab else reason}
+                break
     statuses = {}
     for b in bookings:
         statuses[b.booking_status] = statuses.get(b.booking_status, 0) + 1
 
+    patients = list(dict.fromkeys(
+        ('FAMILY_MEMBER', b.family_member_id) if b.patient_type == 'FAMILY_MEMBER' else ('SELF', 0) for b in bookings
+    ))
+    labs = []
+    for rows in by_lab.values():
+        first = rows[0]
+        mine_live = [b for b in rows if b.booking_status not in wf.VOID]
+        labs.append({
+            'partner': first.partner_id,
+            'partner_name': first.partner.centre_name,
+            'partner_address': first.centre_address_snapshot or first.partner.address_line,
+            'partner_phone': first.partner.contact_phone,
+            'booking_date': first.booking_date,
+            'slot_start_time': first.slot_start_time,
+            'slot_end_time': first.slot_end_time,
+            'booking_ids': [b.booking_id for b in rows],
+            'bookings': [b.pk for b in rows],
+            'items': [i.item_name for i in first.items.all()],
+            'home_collection_fee': _money(total(mine_live, 'home_collection_fee')),
+            'total_amount': _money(total(mine_live, 'total_amount')),
+            'advance_amount_due': _money(total(mine_live, 'advance_amount_due')),
+        })
+
     return {
         'group_ref': lead.group_ref,
-        'patient_count': len(bookings),
+        'patient_count': len(patients),
+        'booking_count': len(bookings),
         'active_count': len(live),
+        'is_multi_lab': multi_lab,
+        'lab_count': len(by_lab),
+        'labs': labs,
         'partner': lead.partner_id,
-        'partner_name': lead.partner.centre_name,
+        'partner_name': ' + '.join(lab['partner_name'] for lab in labs) if multi_lab else lead.partner.centre_name,
         'service_mode': lead.service_mode,
         'booking_date': lead.booking_date,
         'slot_start_time': lead.slot_start_time,
@@ -376,6 +424,63 @@ class GroupBookingCreateSerializer(BookingCreateSerializer):
         limit = max_patients_per_order()
         if len(value) > limit:
             raise serializers.ValidationError(f'One booking can cover at most {limit} patients.')
+        return value
+
+
+class LabPlanRequestSerializer(serializers.Serializer):
+    """POST /api/bookings/lab-plan/ — which lab(s) should run this basket, nearest first."""
+    service_mode = serializers.ChoiceField(choices=['HOME_COLLECTION', 'CENTRE_VISIT'])
+    test_ids = serializers.ListField(child=serializers.IntegerField(min_value=1), required=False, default=list, max_length=100)
+    package_ids = serializers.ListField(child=serializers.IntegerField(min_value=1), required=False, default=list, max_length=50)
+    city = serializers.CharField(max_length=100, required=False, allow_blank=True, default='')
+    pincode = serializers.CharField(max_length=10, required=False, allow_blank=True, default='')
+    latitude = serializers.FloatField(required=False, allow_null=True, min_value=-90, max_value=90)
+    longitude = serializers.FloatField(required=False, allow_null=True, min_value=-180, max_value=180)
+    patient_count = serializers.IntegerField(required=False, default=1, min_value=1)
+    max_labs = serializers.IntegerField(required=False, allow_null=True, min_value=1)
+
+    def validate(self, attrs):
+        if not attrs.get('test_ids') and not attrs.get('package_ids'):
+            raise serializers.ValidationError({'test_ids': 'Select at least one test or package.'})
+        from .services import max_patients_per_order
+        if attrs.get('patient_count', 1) > max_patients_per_order():
+            raise serializers.ValidationError({'patient_count': f'One booking can cover at most {max_patients_per_order()} patients.'})
+        return attrs
+
+
+class SplitLegSerializer(serializers.Serializer):
+    partner_id = serializers.IntegerField(min_value=1)
+    slot_id = serializers.IntegerField(min_value=1)
+    test_ids = serializers.ListField(child=serializers.IntegerField(min_value=1), required=False, default=list)
+    package_ids = serializers.ListField(child=serializers.IntegerField(min_value=1), required=False, default=list)
+
+    def validate(self, attrs):
+        if not attrs.get('test_ids') and not attrs.get('package_ids'):
+            raise serializers.ValidationError('Every lab needs at least one test or package.')
+        return attrs
+
+
+class SplitBookingCreateSerializer(serializers.Serializer):
+    """
+    POST /api/bookings/split/ — one order run by several labs. Each leg names a lab, its
+    slot and the items that lab runs. Patients: `patients: [...]` or patient_type /
+    family_member_id. Address fields as for a single booking.
+    """
+    service_mode = serializers.ChoiceField(choices=['HOME_COLLECTION', 'CENTRE_VISIT'])
+    legs = SplitLegSerializer(many=True, allow_empty=False)
+    patient_type = serializers.ChoiceField(choices=['SELF', 'FAMILY_MEMBER'], default='SELF')
+    family_member_id = serializers.IntegerField(required=False, allow_null=True)
+    patients = GroupPatientSerializer(many=True, required=False)
+    collection_address = serializers.CharField(required=False, allow_blank=True)
+    collection_city = serializers.CharField(required=False, allow_blank=True)
+    collection_pincode = serializers.CharField(required=False, allow_blank=True)
+    collection_landmark = serializers.CharField(required=False, allow_blank=True)
+    address_id = serializers.IntegerField(required=False, allow_null=True)
+
+    def validate_legs(self, value):
+        from partners.matching import max_labs_per_order
+        if len(value) > max_labs_per_order():
+            raise serializers.ValidationError(f'One order can be split across at most {max_labs_per_order()} labs.')
         return value
 
 

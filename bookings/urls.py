@@ -23,6 +23,8 @@ from .views import (
     PayAtCollectionView,
     PartnerBookingDetailView,
     GroupBookingCreateView,
+    LabPlanView,
+    SplitBookingCreateView,
     GroupBookingDetailView,
     GroupPayAdvanceView,
     GroupPayAtCollectionView,
@@ -41,6 +43,9 @@ urlpatterns = [
     path('api/bookings/price-estimate/', PriceEstimateView.as_view(), name='api_booking_price_estimate'),
     path('api/bookings/workflow/', BookingWorkflowView.as_view(), name='api_booking_workflow'),
     path('api/bookings/', BookingListCreateView.as_view(), name='api_bookings_list_create'),
+    # Lab matching: nearest lab with everything, else the fewest labs that cover the basket.
+    path('api/bookings/lab-plan/', LabPlanView.as_view(), name='api_booking_lab_plan'),
+    path('api/bookings/split/', SplitBookingCreateView.as_view(), name='api_booking_split_create'),
     # Household orders (several patients, one address, one slot) — before the <str:pk> routes.
     path('api/bookings/group/', GroupBookingCreateView.as_view(), name='api_booking_group_create'),
     path('api/bookings/group/<str:group_ref>/', GroupBookingDetailView.as_view(), name='api_booking_group_detail'),

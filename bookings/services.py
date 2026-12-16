@@ -1,4 +1,5 @@
 import hashlib
+from itertools import combinations
 import uuid
 from decimal import Decimal, ROUND_DOWN
 
@@ -709,6 +710,120 @@ def _new_group_ref():
     raise WorkflowError("Could not allocate an order reference. Please try again.", code='group_ref_collision', http_status=503)
 
 
+def _check_patient_clash(user, slot, keys):
+    """Same person cannot hold two live seats in the same slot (an unpaid draft holds no seat)."""
+    clashes = Booking.objects.filter(
+        user=user, slot=slot, booking_status__in=wf.ACTIVE - {wf.AWAITING_ADVANCE_PAYMENT},
+    ).values_list('patient_type', 'family_member_id', 'patient_name')
+    taken = {('FAMILY_MEMBER', fm) if pt == 'FAMILY_MEMBER' else ('SELF', 0): name for pt, fm, name in clashes}
+    already = [taken[k] for k in keys if k in taken]
+    if already:
+        raise WorkflowError(
+            f"{', '.join(already)} already {'has' if len(already) == 1 else 'have'} a booking in this slot.",
+            code='patient_already_booked', http_status=409,
+        )
+
+
+def _patient_entries(data):
+    """`patients: [...]` (household) or the single-patient fields, de-duplicated and capped."""
+    entries = data.get('patients') or [
+        {'patient_type': data.get('patient_type') or 'SELF', 'family_member_id': data.get('family_member_id')}
+    ]
+    limit = max_patients_per_order()
+    if len(entries) > limit:
+        raise WorkflowError(f"One booking can cover at most {limit} patients.", code='too_many_patients')
+    keys = [_patient_key(e) for e in entries]
+    if len(set(keys)) != len(keys):
+        raise WorkflowError("Each patient can be added only once.", code='duplicate_patient')
+    return entries, keys
+
+
+def _overlaps(a, b):
+    return a.date == b.date and a.start_time < b.end_time and b.start_time < a.end_time
+
+
+@transaction.atomic
+def create_split_booking_order(user, data: dict):
+    """
+    One order whose tests are run by SEVERAL labs (no single lab nearby offers them all).
+
+        legs: [{partner_id, slot_id, test_ids, package_ids}, ...]
+
+    Every lab gets its own booking per patient (own items, slot, price, workflow,
+    report and refund), all linked by one `group_ref`, so the patient still pays,
+    tracks and cancels the order as one. All-or-nothing: if any leg fails
+    validation (menu, pincode, slot, clash), nothing is created.
+
+    Returns (bookings, group_ref). Raises WorkflowError.
+    """
+    from partners.matching import max_labs_per_order
+
+    legs = data.get('legs') or []
+    limit = max_labs_per_order()
+    if not legs:
+        raise WorkflowError("Choose at least one lab.", code='legs_required')
+    if len(legs) > limit:
+        raise WorkflowError(f"One order can be split across at most {limit} labs.", code='too_many_labs')
+    service_mode = data.get('service_mode')
+    if service_mode not in ('HOME_COLLECTION', 'CENTRE_VISIT'):
+        raise WorkflowError("Invalid service mode. Choose 'HOME_COLLECTION' or 'CENTRE_VISIT'.", code='invalid_service_mode')
+
+    partner_ids = [int(leg.get('partner_id') or 0) for leg in legs]
+    if len(set(partner_ids)) != len(partner_ids):
+        raise WorkflowError("Each lab can appear only once in an order — put all its tests in one leg.", code='duplicate_lab')
+    seen = set()
+    for leg in legs:
+        leg_items = {('test', int(i)) for i in leg.get('test_ids') or []} | {('package', int(i)) for i in leg.get('package_ids') or []}
+        if not leg_items:
+            raise WorkflowError("Every lab in the order needs at least one test or package.", code='empty_leg')
+        dup = leg_items & seen
+        if dup:
+            raise WorkflowError("A test can be booked at only one lab in the same order.", code='duplicate_item')
+        seen |= leg_items
+
+    entries, keys = _patient_entries(data)
+    patients = [_resolve_patient(user, e.get('patient_type', 'SELF'), e.get('family_member_id')) for e in entries]
+
+    # Lock partners/slots in a stable (pk) order so two concurrent orders can't deadlock.
+    resolved = []
+    for leg in sorted(legs, key=lambda leg: (int(leg.get('partner_id') or 0))):
+        partner, _ = _resolve_partner({'partner_id': leg.get('partner_id'), 'service_mode': service_mode})
+        location = _resolve_location(user, partner, service_mode, data)
+        slot = _resolve_slot(partner, leg.get('slot_id'), seats=len(patients))
+        _check_patient_clash(user, slot, keys)
+        pricing = _price_or_raise(partner, leg, service_mode, location['collection_pincode'], len(patients))
+        resolved.append((leg, partner, location, slot, pricing))
+
+    if service_mode == 'CENTRE_VISIT':
+        # The patient can't be at two centres at once.
+        slots = [r[3] for r in resolved]
+        for a, b in combinations(range(len(slots)), 2):
+            if _overlaps(slots[a], slots[b]):
+                raise WorkflowError(
+                    f"Your visits to {resolved[a][1].centre_name} and {resolved[b][1].centre_name} overlap. "
+                    "Pick different times so you can reach both centres.",
+                    code='slot_overlap', http_status=409,
+                )
+
+    # Keep the order the patient saw (nearest lab first), not the lock order.
+    position = {int(leg.get('partner_id')): i for i, leg in enumerate(legs)}
+    resolved.sort(key=lambda r: position[r[1].pk])
+
+    group_ref = _new_group_ref()
+    bookings = []
+    for _leg, partner, location, slot, pricing in resolved:
+        templates = _item_templates(pricing['_items'])
+        bookings += [
+            _create_booking_row(user, partner, service_mode, patient, location, slot, ledger, templates, group_ref=group_ref)
+            for patient, ledger in zip(patients, pricing['_ledgers'])
+        ]
+    address_ref = resolved[0][2]['collection_address_ref']
+    if address_ref:
+        from accounts.addresses import touch_address
+        touch_address(address_ref)
+    return bookings, group_ref
+
+
 @transaction.atomic
 def create_group_booking_order(user, data: dict):
     """
@@ -733,18 +848,7 @@ def create_group_booking_order(user, data: dict):
     patients = [_resolve_patient(user, e.get('patient_type', 'SELF'), e.get('family_member_id')) for e in entries]
     location = _resolve_location(user, partner, service_mode, data)
     slot = _resolve_slot(partner, data.get('slot_id'), seats=len(patients))
-
-    # Same person cannot hold two live seats in the same slot (an unpaid draft holds no seat).
-    clashes = Booking.objects.filter(
-        user=user, slot=slot, booking_status__in=wf.ACTIVE - {wf.AWAITING_ADVANCE_PAYMENT},
-    ).values_list('patient_type', 'family_member_id', 'patient_name')
-    taken = {('FAMILY_MEMBER', fm) if pt == 'FAMILY_MEMBER' else ('SELF', 0): name for pt, fm, name in clashes}
-    already = [taken[k] for k in keys if k in taken]
-    if already:
-        raise WorkflowError(
-            f"{', '.join(already)} already {'has' if len(already) == 1 else 'have'} a booking in this slot.",
-            code='patient_already_booked', http_status=409,
-        )
+    _check_patient_clash(user, slot, keys)
 
     pricing = _price_or_raise(partner, data, service_mode, location['collection_pincode'], len(patients))
     templates = _item_templates(pricing['_items'])
@@ -1111,6 +1215,27 @@ def join_names(names):
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}" if names else ''
 
 
+def _patient_names(bookings):
+    """Distinct patient names, first-seen order (a split order has one booking per lab per patient)."""
+    return list(dict.fromkeys(b.patient_name for b in bookings))
+
+
+def _by_partner(bookings):
+    """[(partner, [bookings])] in first-seen order — one entry per lab on the order."""
+    out = {}
+    for b in bookings:
+        out.setdefault(b.partner_id, (b.partner, []))[1].append(b)
+    return list(out.values())
+
+
+def _order_scope(bookings, labs):
+    people = len(_patient_names(bookings))
+    parts = [f"{people} patient{'s' if people != 1 else ''}"]
+    if len(labs) > 1:
+        parts.append(f"{len(labs)} labs")
+    return ' at '.join(parts)
+
+
 def _when(b):
     return f"{b.booking_date:%d %b} at {b.slot_start_time:%H:%M}"
 
@@ -1133,16 +1258,24 @@ def pay_group_advance(user, group_ref, payment_mode='ONLINE', gateway_transactio
     txn = gateway_transaction_id or f"TXN-{uuid.uuid4().hex[:8].upper()}"
     payments = [_apply_advance(b, payment_mode, txn, {'group_ref': group_ref}, gateway_order=gateway_order) for b in pending]
     total = sum((p.amount for p in payments), Decimal('0.00'))
-    lead, names = pending[0], join_names([b.patient_name for b in pending])
+    lead, names = pending[0], join_names(_patient_names(pending))
+    labs = _by_partner(pending)
 
     notify(user, 'PAYMENT_RESULT', 'Advance Payment (30%) Received',
-           f"30% advance of ₹{total} received for {len(pending)} patients ({names}) — order {group_ref}. "
-           "Your booking request is now awaiting partner confirmation.", booking=lead)
-    if lead.partner.user_id:
-        notify(lead.partner.user, 'BOOKING_REMINDER', f'New household booking · {len(pending)} patients',
-               f"Order {group_ref}: {names} at one address, {_when(lead)}. "
-               f"Bookings {', '.join(b.booking_id for b in pending)} await your confirmation.",
-               booking=lead, push=True)
+           f"30% advance of ₹{total} received for {_order_scope(pending, labs)} ({names}) — order {group_ref}. "
+           f"Your booking request is now awaiting {'partner' if len(labs) == 1 else 'each lab’s'} confirmation.", booking=lead)
+    for partner, mine in labs:
+        if not partner.user_id:
+            continue
+        who = join_names(_patient_names(mine))
+        if len(mine) > 1:
+            title, body = f'New household booking · {len(mine)} patients', f"Order {group_ref}: {who} at one address, {_when(mine[0])}. "
+        else:
+            title, body = 'New booking received', f"Order {group_ref}: {who}, {_when(mine[0])}. "
+        notify(partner.user, 'BOOKING_REMINDER', title,
+               body + f"Booking{'s' if len(mine) > 1 else ''} {', '.join(b.booking_id for b in mine)} "
+               f"await{'' if len(mine) > 1 else 's'} your confirmation.",
+               booking=mine[0], push=True)
     return pending, payments
 
 
@@ -1153,22 +1286,32 @@ def choose_group_pay_at_collection(user, group_ref):
     pending = _awaiting_payment(rows)
     lead = pending[0]
     total = sum((b.total_amount for b in pending), Decimal('0.00'))
-    ok, reason = pay_at_collection_eligibility(lead.partner, total, user)
-    if not ok:
-        raise WorkflowError(reason, code='pay_at_collection_unavailable')
+    labs = _by_partner(pending)
+    # Each lab carries the no-show risk of its own share, so each one must allow it.
+    for partner, mine in labs:
+        ok, reason = pay_at_collection_eligibility(partner, sum((b.total_amount for b in mine), Decimal('0.00')), user)
+        if not ok:
+            raise WorkflowError(f"{partner.centre_name}: {reason}" if len(labs) > 1 else reason,
+                                code='pay_at_collection_unavailable')
     _claim_group_seats(pending)
     for b in pending:
         _apply_pay_later(b, user, {'group_ref': group_ref})
 
     where = 'to the sample collector' if lead.service_mode == 'HOME_COLLECTION' else 'at the centre'
-    names = join_names([b.patient_name for b in pending])
+    names = join_names(_patient_names(pending))
+    split = f" across {len(labs)} labs (each lab collects its own share)" if len(labs) > 1 else ''
     notify(user, 'PAYMENT_RESULT', 'Booking request sent',
-           f"Order {group_ref} for {names} is awaiting partner confirmation. Pay ₹{total} {where} "
+           f"Order {group_ref} for {names} is awaiting partner confirmation. Pay ₹{total} {where}{split} "
            "(cash or UPI), or pay online any time after the lab confirms.", booking=lead)
-    if lead.partner.user_id:
-        notify(lead.partner.user, 'BOOKING_REMINDER', 'New household booking · pay at collection',
-               f"Order {group_ref}: {names} at one address, {_when(lead)}. Collect ₹{total} {where}.",
-               booking=lead, push=True)
+    for partner, mine in labs:
+        if not partner.user_id:
+            continue
+        share = sum((b.total_amount for b in mine), Decimal('0.00'))
+        title = 'New household booking · pay at collection' if len(mine) > 1 else 'New booking · pay at collection'
+        notify(partner.user, 'BOOKING_REMINDER', title,
+               f"Order {group_ref}: {join_names(_patient_names(mine))}"
+               f"{' at one address' if len(mine) > 1 else ''}, {_when(mine[0])}. Collect ₹{share} {where}.",
+               booking=mine[0], push=True)
     return pending
 
 
@@ -1188,13 +1331,15 @@ def cancel_group(user, group_ref, reason):
 
     lead = targets[0]
     notify(user, 'BOOKING_CANCELLED', 'Booking Cancelled',
-           f"Order {group_ref} ({join_names([b.patient_name for b in targets])}) has been cancelled."
+           f"Order {group_ref} ({join_names(_patient_names(targets))}) has been cancelled."
            + (f" A refund of ₹{refunded} will be credited within 3-5 working days." if refunded else ""),
            booking=lead)
-    if was_submitted and lead.partner.user_id:
-        notify(lead.partner.user, 'BOOKING_CANCELLED', 'Household booking cancelled by patient',
-               f"Order {group_ref}: {', '.join(b.booking_id for b in was_submitted)} cancelled. Reason: {reason}",
-               booking=lead)
+    for partner, mine in _by_partner(was_submitted):
+        if partner.user_id:
+            notify(partner.user, 'BOOKING_CANCELLED',
+                   'Household booking cancelled by patient' if len(mine) > 1 else 'Booking cancelled by patient',
+                   f"Order {group_ref}: {', '.join(b.booking_id for b in mine)} cancelled. Reason: {reason}",
+                   booking=mine[0])
     return targets
 
 

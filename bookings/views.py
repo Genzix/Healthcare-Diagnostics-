@@ -29,6 +29,8 @@ from .serializers import (
     BookingCancelSerializer,
     NotificationSerializer,
     GroupBookingCreateSerializer,
+    LabPlanRequestSerializer,
+    SplitBookingCreateSerializer,
     GatewayOrderCreateSerializer,
     GatewayPaymentVerifySerializer,
     group_summary,
@@ -55,6 +57,7 @@ from .services import (
     send_system_notification,
     public_pricing,
     create_group_booking_order,
+    create_split_booking_order,
     pay_group_advance,
     choose_group_pay_at_collection,
     cancel_group,
@@ -359,6 +362,56 @@ class GroupBookingCreateView(APIView):
         return Response(
             group_payload(request.user, group_ref, message=f"Booking created for {len(bookings)} patients. "
                                                           "Pay the 30% advance online, or choose pay at collection."),
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class LabPlanView(APIView):
+    """
+    POST /api/bookings/lab-plan/
+    {service_mode, test_ids, package_ids, city, pincode, latitude, longitude, patient_count}
+
+    Picks the lab(s) for the basket: the nearest lab that offers everything; else the
+    fewest nearby labs that together cover it (a split order); and lists items no lab
+    nearby offers. Every amount is the exact price checkout will charge.
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request, *args, **kwargs):
+        from partners.matching import MatchError, plan_labs
+        serializer = LabPlanRequestSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response({"success": False, "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            plan = plan_labs(**serializer.validated_data, user=request.user)
+        except MatchError as exc:
+            return Response({"success": False, "code": exc.code, "message": exc.message}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({"success": True, **plan}, status=status.HTTP_200_OK)
+
+
+class SplitBookingCreateView(APIView):
+    """
+    POST /api/bookings/split/
+    {service_mode, legs: [{partner_id, slot_id, test_ids, package_ids}], patients | patient_type, address…}
+
+    One order run by several labs: one booking per lab (per patient), linked by a
+    group_ref, so it is paid / tracked / cancelled through the /api/bookings/group/ routes.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, *args, **kwargs):
+        serializer = SplitBookingCreateSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response({"success": False, "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            bookings, group_ref = create_split_booking_order(request.user, serializer.validated_data)
+        except WorkflowError as exc:
+            return workflow_error_response(exc)
+        labs = len({b.partner_id for b in bookings})
+        return Response(
+            group_payload(request.user, group_ref, message=(
+                f"Booking created across {labs} labs. " if labs > 1 else "Booking created. "
+            ) + "Pay the 30% advance online, or choose pay at collection."),
             status=status.HTTP_201_CREATED,
         )
 

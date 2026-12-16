@@ -130,7 +130,8 @@ def _resolve_target(user, purpose, booking_ref=None, group_ref=None):
 
 def _description(purpose, lead, bookings):
     if purpose == GatewayOrder.PURPOSE_GROUP_ADVANCE:
-        return f"30% advance · {len(bookings)} patients · {lead.group_ref}"
+        labs = Booking.objects.filter(pk__in=bookings).values('partner_id').distinct().count()
+        return f"30% advance · {len(bookings)} bookings{f' · {labs} labs' if labs > 1 else ''} · {lead.group_ref}"
     if purpose == GatewayOrder.PURPOSE_ADVANCE:
         return f"30% advance · {lead.booking_id}"
     return f"{'Balance' if lead.advance_amount_paid > 0 else 'Payment'} · {lead.booking_id}"
