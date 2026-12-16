@@ -26,12 +26,17 @@ from django.db.models.functions import Upper
 from django.utils import timezone
 from django.utils.text import slugify
 
+from . import dedupe
 from .models import Category, DiagnosticTest
 from .sample_types import infer_sample_types, parse_sample_types, sample_types_label
 
 MAX_FILE_BYTES = 5 * 1024 * 1024
 MAX_ROWS = 5000
 MODES = ('upsert', 'create_only')
+# A new code whose name is already in the catalogue (another lab's code for the same test):
+#   block  -> action 'duplicate', not created (default)
+#   create -> created anyway, with a warning
+ON_DUPLICATE = ('block', 'create')
 DEFAULT_FASTING_HOURS = 8
 MAX_PRICE = Decimal('99999999.99')
 CODE_RE = re.compile(r'^[A-Z0-9][A-Z0-9._/\-]{0,49}$')
@@ -262,11 +267,12 @@ class Row:
     category_text: str = ''
     errors: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
-    action: str = 'create'                           # create | update | unchanged | skip | error
+    action: str = 'create'                           # create | update | unchanged | skip | duplicate | error
     test: DiagnosticTest = None
     category: Category = None
     category_is_new: bool = False
     changes: dict = field(default_factory=dict)
+    duplicate_of: list = field(default_factory=list)
 
     def as_dict(self):
         v = self.values
@@ -288,6 +294,7 @@ class Row:
             'errors': self.errors,
             'warnings': self.warnings,
             'changes': self.changes,
+            'duplicate_of': self.duplicate_of,
         }
 
 
@@ -406,7 +413,7 @@ def parse_row(line, cells, cols):
 
 # ───────────────────────── planning ─────────────────────────
 
-def _plan(rows, *, mode, create_categories, default_category):
+def _plan(rows, *, mode, create_categories, default_category, on_duplicate='block'):
     codes = [r.code for r in rows if r.code]
     existing = {
         normalize_code(t.code): t
@@ -424,6 +431,8 @@ def _plan(rows, *, mode, create_categories, default_category):
     by_slug = {c.slug: c for c in by_name.values()}
     new_categories = {}
     first_seen = {}
+    names = dedupe.catalogue_index()         # existing master tests
+    file_names = dedupe.NameIndex()          # new tests earlier in this file
 
     for row in rows:
         if row.code:
@@ -462,6 +471,15 @@ def _plan(rows, *, mode, create_categories, default_category):
             row.action = 'error'
             continue
 
+        if row.test is not None and row.test.merged_into_id:
+            row.action = 'skip'
+            row.warnings.append(f'Code {row.code} was merged into test id {row.test.merged_into_id}; '
+                                'edit that test instead.')
+            continue
+
+        if row.test is None and _flag_duplicate(row, names, file_names, on_duplicate):
+            continue
+
         if row.test is None:
             row.action = 'create'
             if 'sample_types' not in row.values:
@@ -470,6 +488,7 @@ def _plan(rows, *, mode, create_categories, default_category):
             if row.values.get('fasting_required') and not row.values.get('fasting_duration_hours'):
                 row.values['fasting_duration_hours'] = DEFAULT_FASTING_HOURS
                 row.warnings.append(f'Fasting hours not given; set to {DEFAULT_FASTING_HOURS}.')
+            file_names.add({'id': f'row-{row.line}', 'name': row.name, 'code': row.code})
         elif mode == 'create_only':
             row.action = 'skip'
             row.warnings.append('A test with this code already exists; left unchanged.')
@@ -478,6 +497,32 @@ def _plan(rows, *, mode, create_categories, default_category):
             row.action = 'update' if row.changes else 'unchanged'
 
     return rows, list(new_categories.values())
+
+
+def _flag_duplicate(row, names, file_names, on_duplicate):
+    """New code, same test (by name) as one already in the catalogue or earlier in the file."""
+    if not row.name:
+        return False
+    same = names.strong(row.name)
+    in_file = file_names.strong(row.name)
+    if not (same or in_file):
+        near = names.possible(row.name)
+        if near:
+            row.warnings.append('Similar name already in the catalogue: '
+                                + ', '.join(f'"{t["name"]}" ({t["code"]})' for t in near[:3]) + '. Check it is not the same test.')
+        return False
+    row.duplicate_of = [dedupe.brief(t) for t in same] + [
+        {'id': None, 'code': t['code'], 'name': t['name'], 'line': int(t['id'][4:])} for t in in_file
+    ]
+    where = (f'the catalogue as "{same[0]["name"]}" ({same[0]["code"]})' if same
+             else f'this file as "{in_file[0]["name"]}" ({in_file[0]["code"]}, row {in_file[0]["id"][4:]})')
+    if on_duplicate == 'create':
+        row.warnings.append(f'Same test as {where}; created anyway (on_duplicate=create).')
+        return False
+    row.action = 'duplicate'
+    row.warnings.append(f'Same test already in {where}. Not created: add this code on the partner\'s menu, '
+                        'merge later, or re-run with on_duplicate=create.')
+    return True
 
 
 def _diff(row):
@@ -501,10 +546,12 @@ def _diff(row):
 # ───────────────────────── entry point ─────────────────────────
 
 def run_import(uploaded, *, dry_run=True, mode='upsert', create_categories=True,
-               default_category=None, skip_invalid=True):
+               default_category=None, skip_invalid=True, on_duplicate='block'):
     """Parse, plan and (unless dry_run) apply. Returns a JSON-ready report."""
     if mode not in MODES:
         raise ImportFileError(f'mode must be one of: {", ".join(MODES)}.')
+    if on_duplicate not in ON_DUPLICATE:
+        raise ImportFileError(f'on_duplicate must be one of: {", ".join(ON_DUPLICATE)}.')
 
     header, data, header_line = read_table(uploaded)
     cols, labels, ignored = map_columns(header)
@@ -524,7 +571,7 @@ def run_import(uploaded, *, dry_run=True, mode='upsert', create_categories=True,
         raise ImportFileError(f'The file has {len(rows)} rows. Import at most {MAX_ROWS} at a time.')
 
     rows, new_categories = _plan(rows, mode=mode, create_categories=create_categories,
-                                 default_category=default_category)
+                                 default_category=default_category, on_duplicate=on_duplicate)
     report = _report(rows, labels, ignored, new_categories, dry_run=dry_run)
     if dry_run:
         return report
@@ -543,7 +590,7 @@ def run_import(uploaded, *, dry_run=True, mode='upsert', create_categories=True,
 
 
 def _report(rows, labels, ignored, new_categories, *, dry_run):
-    counts = {k: 0 for k in ('create', 'update', 'unchanged', 'skip', 'error')}
+    counts = {k: 0 for k in ('create', 'update', 'unchanged', 'skip', 'duplicate', 'error')}
     for r in rows:
         counts[r.action] += 1
     return {

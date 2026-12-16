@@ -235,6 +235,66 @@ def offers_for(partner, kind, ids=None, items=None):
     return {i.pk: resolve(partner, kind, i, rows.get(i.pk)) for i in items}
 
 
+def active_partners(city='', pincode=''):
+    """ACTIVE centres, optionally only those in a city or serving a pincode (centre or home collection)."""
+    from django.db.models import Q
+    from .cities import filter_by_city, tidy_city
+    from .models import DiagnosticPartner
+    qs = DiagnosticPartner.objects.filter(status='ACTIVE')
+    city = tidy_city(city)
+    pin = re.sub(r'\D', '', str(pincode or ''))[:6]
+    if pin:
+        near = Q(pincode=pin) | Q(service_areas__pincode=pin, service_areas__is_active=True)
+        if city:
+            near |= Q(pk__in=filter_by_city(qs, city).values('pk'))
+        qs = qs.filter(near).distinct()
+    elif city:
+        qs = filter_by_city(qs, city)
+    return list(qs)
+
+
+def availability(kind, items, partners):
+    """
+    Patient view of each catalogue item across many centres: one entry per item, however
+    many labs sell it under however many codes.
+
+        {item_id: {'labs': 3, 'price_from': 350.0, 'price_to': 480.0, 'mrp': 600.0,
+                   'discount_percent': 42}}
+
+    Prices come from resolve(), the same rule booking uses, so the list never shows a
+    price the checkout won't honour. Queries: one, whatever the number of items/partners.
+    """
+    items = list(items)
+    partners = {p.pk: p for p in partners}
+    rows = {}
+    if items and partners:
+        for r in _model(kind).objects.filter(partner_id__in=partners, **{f'{kind}_id__in': [i.pk for i in items]}):
+            rows.setdefault(getattr(r, f'{kind}_id'), {})[r.partner_id] = r
+    full = [p for p in partners.values() if p.menu_mode == p.MENU_FULL]
+
+    out = {}
+    for item in items:
+        item_rows = rows.get(item.pk, {})
+        offers = [o for o in (resolve(partners[pid], kind, item, r) for pid, r in item_rows.items()) if o.offered]
+        plain = [p for p in full if p.pk not in item_rows]
+        if plain:
+            o = resolve(plain[0], kind, item)       # every no-override FULL centre sells on catalogue terms
+            if o.offered:
+                offers.extend([o] * len(plain))
+        if not offers:
+            out[item.pk] = {'labs': 0, 'price_from': None, 'price_to': None, 'mrp': None, 'discount_percent': 0}
+            continue
+        best = min(offers, key=lambda o: (o.price, -(o.mrp or 0)))
+        out[item.pk] = {
+            'labs': len(offers),
+            'price_from': _f(best.price),
+            'price_to': _f(max(o.price for o in offers)),
+            'mrp': _f(best.mrp),
+            'discount_percent': discount_percent(best.mrp, best.price),
+        }
+    return out
+
+
 def partners_offering(partners, test_ids=(), package_ids=()):
     """Subset of `partners` (ids) that offer every requested item. One query per kind."""
     from .models import DiagnosticPartner

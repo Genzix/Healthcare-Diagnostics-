@@ -84,6 +84,7 @@ class DiagnosticTestSerializer(serializers.ModelSerializer):
             'discount',
             'status',
             'is_available',
+            'merged_into',
             'active',
             'is_active',
             'featured',
@@ -96,6 +97,7 @@ class DiagnosticTestSerializer(serializers.ModelSerializer):
             'name': {'required': False},
             'code': {'required': False},
             'description': {'required': False, 'allow_blank': True},
+            'merged_into': {'read_only': True},
         }
 
     def to_internal_value(self, data):
@@ -171,7 +173,29 @@ class DiagnosticTestSerializer(serializers.ModelSerializer):
         mrp = attrs['mrp'] if 'mrp' in attrs else getattr(inst, 'mrp', None)
         if price is not None and mrp is not None and mrp < price:
             raise serializers.ValidationError({'mrp': 'MRP cannot be lower than the selling price.'})
+        self._check_duplicate(attrs)
         return attrs
+
+    def _check_duplicate(self, attrs):
+        """
+        One master test per real test: "CBC" can't be added next to "Complete Blood Count (CBC)".
+        A lab's own code for it belongs on the partner menu. Send allow_duplicate=true to override.
+        """
+        name = attrs.get('name')
+        if not name or (self.instance is not None and name == self.instance.name):
+            return
+        raw = getattr(self, 'initial_data', {}) or {}
+        if str(raw.get('allow_duplicate', '')).strip().lower() in ('1', 'true', 'yes', 'on'):
+            return
+        from .dedupe import brief, catalogue_index
+        same = catalogue_index().strong(name, exclude=getattr(self.instance, 'pk', None))
+        if same:
+            first = same[0]
+            raise serializers.ValidationError({
+                'name': [f'"{name}" is already in the catalogue as "{first["name"]}" (code {first["code"]}). '
+                         f'Add the lab\'s own code on that partner\'s menu instead, or send allow_duplicate=true.'],
+                'duplicate_of': [brief(t) for t in same],
+            })
 
     def to_representation(self, instance):
         data = super().to_representation(instance)

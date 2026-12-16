@@ -74,6 +74,10 @@ class DiagnosticTest(models.Model):
         help_text="Lab-to-lab (B2B) price. Internal: never shown to patients.",
     )
     is_available = models.BooleanField(default=True)
+    merged_into = models.ForeignKey(
+        'self', on_delete=models.SET_NULL, null=True, blank=True, related_name='merged_tests',
+        help_text="Duplicate of this test: hidden, its partner codes and bookings moved to the target",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

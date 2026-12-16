@@ -5,6 +5,8 @@ from .views import (
     DiagnosticTestDetailView,
     DiagnosticTestImportView,
     DiagnosticTestImportTemplateView,
+    DiagnosticTestDuplicatesView,
+    DiagnosticTestMergeView,
     HealthPackageListView,
     HealthPackageDetailView,
 )
@@ -27,6 +29,8 @@ urlpatterns = [
     path('api/admin/tests/', DiagnosticTestListView.as_view(), name='api_admin_tests_list_create'),
     path('api/admin/tests/import/', DiagnosticTestImportView.as_view(), name='api_admin_tests_import'),
     path('api/admin/tests/import/template/', DiagnosticTestImportTemplateView.as_view(), name='api_admin_tests_import_template'),
+    path('api/admin/tests/duplicates/', DiagnosticTestDuplicatesView.as_view(), name='api_admin_tests_duplicates'),
+    path('api/admin/tests/merge/', DiagnosticTestMergeView.as_view(), name='api_admin_tests_merge'),
     path('api/admin/tests/<int:pk>/', DiagnosticTestDetailView.as_view(), name='api_admin_test_detail'),
     path('api/admin/packages/', HealthPackageListView.as_view(), name='api_admin_packages_list_create'),
     path('api/admin/packages/<int:pk>/', HealthPackageDetailView.as_view(), name='api_admin_package_detail'),

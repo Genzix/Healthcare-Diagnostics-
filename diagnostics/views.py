@@ -6,7 +6,7 @@ from rest_framework.permissions import AllowAny, BasePermission
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from . import importer
+from . import dedupe, importer
 from .models import Category, DiagnosticTest, HealthPackage
 from .sample_types import parse_sample_types
 from .serializers import (
@@ -37,6 +37,45 @@ def _flag(value, default):
     if value in (None, ''):
         return default
     return str(value).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _with_availability(kind, items, data, request):
+    """
+    Patient catalogue: one row per master item, with how many labs sell it and the price range
+    across them (?city= / ?pincode= narrow it to nearby labs). Items no lab sells are hidden
+    once labs exist (or a location is given); ?include_unavailable=true shows them.
+    ?sort=price orders by the lowest lab price.
+    """
+    from partners import menu as partner_menu
+
+    qp = request.query_params
+    city, pincode = qp.get('city') or '', qp.get('pincode') or qp.get('service_pincode') or ''
+    partners = partner_menu.active_partners(city, pincode)
+    avail = partner_menu.availability(kind, items, partners)
+    hide = not _flag(qp.get('include_unavailable'), False) and bool(partners or city.strip() or pincode.strip())
+
+    rows = []
+    for item, row in zip(items, data):
+        a = avail[item.pk]
+        if hide and not a['labs']:
+            continue
+        row = dict(row)
+        row['availability'] = a
+        row['labs_count'] = a['labs']
+        row['price_from'] = a['price_from']
+        rows.append(row)
+    if (qp.get('sort') or '').lower() in ('price', 'price_asc'):
+        rows.sort(key=lambda r: (r['price_from'] is None, r['price_from'] or 0))
+    elif (qp.get('sort') or '').lower() == 'price_desc':
+        rows.sort(key=lambda r: (r['price_from'] is None, -(r['price_from'] or 0)))
+    return rows, {"labs_in_area": len(partners)}
+
+
+class _ShowAll:
+    """Request wrapper for a single item: never hide it, keep the caller's city / pincode."""
+
+    def __init__(self, request):
+        self.query_params = {**request.query_params.dict(), 'include_unavailable': 'true'}
 
 
 class CategoryListView(APIView):
@@ -88,21 +127,26 @@ class DiagnosticTestListView(APIView):
 
     def get(self, request, *args, **kwargs):
         is_admin_endpoint = request.path.startswith('/api/admin/')
-        if is_admin_endpoint or request.query_params.get('include_all') in ['true', '1']:
+        is_public = not (is_admin_endpoint or request.query_params.get('include_all') in ['true', '1'])
+        if not is_public:
             queryset = DiagnosticTest.objects.all().select_related('category')
             is_avail = request.query_params.get('is_available')
             if is_avail is not None:
                 queryset = queryset.filter(is_available=is_avail.lower() in ['true', '1'])
         else:
-            queryset = DiagnosticTest.objects.filter(is_available=True).select_related('category')
+            queryset = DiagnosticTest.objects.filter(
+                is_available=True, merged_into__isnull=True,
+            ).select_related('category')
 
-        search = request.query_params.get('search')
+        search = (request.query_params.get('search') or '').strip()
         if search:
+            # A lab's own code ("1MD-HYD-CBC", "HM001") finds the one master test it maps to.
             queryset = queryset.filter(
                 Q(name__icontains=search) |
                 Q(code__icontains=search) |
-                Q(description__icontains=search)
-            )
+                Q(description__icontains=search) |
+                Q(partner_pricings__code__iexact=search)
+            ).distinct()
 
         category = request.query_params.get('category')
         if category:
@@ -124,13 +168,18 @@ class DiagnosticTestListView(APIView):
         if fasting is not None:
             queryset = queryset.filter(fasting_required=fasting.lower() in ['true', '1'])
 
-        serializer = DiagnosticTestSerializer(queryset, many=True, context={'include_internal': is_admin_endpoint})
+        tests = list(queryset)
+        data = DiagnosticTestSerializer(tests, many=True, context={'include_internal': is_admin_endpoint}).data
+        extra = {}
+        if is_public:
+            data, extra = _with_availability('test', tests, data, request)
         return Response(
             {
                 "success": True,
-                "count": queryset.count(),
-                "tests": serializer.data,
-                "results": serializer.data,
+                "count": len(data),
+                **extra,
+                "tests": data,
+                "results": data,
             },
             status=status.HTTP_200_OK
         )
@@ -168,14 +217,20 @@ class DiagnosticTestDetailView(APIView):
                 status=status.HTTP_404_NOT_FOUND
             )
 
-        serializer = DiagnosticTestSerializer(test, context=_ctx(request))
-        return Response(
-            {
-                "success": True,
-                "test": serializer.data,
-            },
-            status=status.HTTP_200_OK
-        )
+        merged_from = None
+        if not _is_admin_path(request):
+            hops = 0
+            while test.merged_into_id and hops < 10:   # old link to a merged duplicate
+                merged_from, hops = merged_from or test.pk, hops + 1
+                test = DiagnosticTest.objects.select_related('category').get(pk=test.merged_into_id)
+
+        data = DiagnosticTestSerializer(test, context=_ctx(request)).data
+        if not _is_admin_path(request):
+            [data], _ = _with_availability('test', [test], [data], _ShowAll(request))
+        body = {"success": True, "test": data}
+        if merged_from:
+            body["merged_from"] = merged_from
+        return Response(body, status=status.HTTP_200_OK)
 
     def put(self, request, pk, *args, **kwargs):
         try:
@@ -263,21 +318,27 @@ class HealthPackageListView(APIView):
         else:
             queryset = HealthPackage.objects.filter(is_available=True).prefetch_related('tests')
 
-        search = request.query_params.get('search')
+        search = (request.query_params.get('search') or '').strip()
         if search:
             queryset = queryset.filter(
                 Q(name__icontains=search) |
                 Q(code__icontains=search) |
-                Q(description__icontains=search)
-            )
+                Q(description__icontains=search) |
+                Q(partner_pricings__code__iexact=search)
+            ).distinct()
 
-        serializer = HealthPackageSerializer(queryset, many=True)
+        packages = list(queryset)
+        data = HealthPackageSerializer(packages, many=True).data
+        extra = {}
+        if not (request.path.startswith('/api/admin/') or request.query_params.get('include_all') in ['true', '1']):
+            data, extra = _with_availability('package', packages, data, request)
         return Response(
             {
                 "success": True,
-                "count": queryset.count(),
-                "packages": serializer.data,
-                "results": serializer.data,
+                "count": len(data),
+                **extra,
+                "packages": data,
+                "results": data,
             },
             status=status.HTTP_200_OK
         )
@@ -416,8 +477,11 @@ class DiagnosticTestImportView(APIView):
       default_category   category id for rows without one (optional)
       skip_invalid       true (default) -> import valid rows, report the rest;
                          false -> import nothing if any row has errors
+      on_duplicate       block (default) -> a new code whose test is already in the catalogue
+                         under another name/code is not created (action "duplicate");
+                         create -> create it anyway, with a warning
 
-    Always returns a per-row report: action (create | update | unchanged | skip | error),
+    Always returns a per-row report: action (create | update | unchanged | skip | duplicate | error),
     errors, warnings and, for updates, the fields that change.
     """
     permission_classes = [IsCatalogueAdmin]
@@ -447,6 +511,7 @@ class DiagnosticTestImportView(APIView):
                 create_categories=_flag(request.data.get('create_categories'), True),
                 default_category=default_category,
                 skip_invalid=_flag(request.data.get('skip_invalid'), True),
+                on_duplicate=(request.data.get('on_duplicate') or 'block').strip().lower(),
             )
         except importer.ImportFileError as exc:
             return Response({"success": False, "message": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
@@ -456,7 +521,8 @@ class DiagnosticTestImportView(APIView):
         if dry_run:
             s = report['summary']
             report['message'] = (f"{s['create']} new, {s['update']} to update, {s['unchanged']} unchanged, "
-                                 f"{s['skip']} skipped, {s['error']} with errors.")
+                                 f"{s['skip']} skipped, {s['duplicate']} duplicate(s) of existing tests, "
+                                 f"{s['error']} with errors.")
         ok = dry_run or report.get('committed', False)
         return Response({"success": ok, **report},
                         status=status.HTTP_200_OK if ok else status.HTTP_400_BAD_REQUEST)
@@ -470,3 +536,67 @@ class DiagnosticTestImportTemplateView(APIView):
         res = HttpResponse(importer.template_csv(), content_type='text/csv; charset=utf-8')
         res['Content-Disposition'] = 'attachment; filename="test-import-template.csv"'
         return res
+
+
+class DiagnosticTestDuplicatesView(APIView):
+    """
+    GET /api/admin/tests/duplicates/ -> master tests that are the same real-world test.
+
+      groups    strong matches (same name after normalising, or a declared alias / acronym):
+                merge each with POST /api/admin/tests/merge/
+      possible  near-identical names (likely typos): check by hand
+    """
+    permission_classes = [IsCatalogueAdmin]
+
+    def get(self, request, *args, **kwargs):
+        from django.db.models import Count
+        groups, possible = dedupe.duplicate_groups()
+        ids = {t['id'] for g in groups for t in g} | {i for pair in possible for i in pair}
+        stats = {
+            t['id']: t for t in DiagnosticTest.objects.filter(pk__in=ids).annotate(
+                partners=Count('partner_pricings', distinct=True), bookings=Count('booking_items', distinct=True),
+            ).values('id', 'code', 'name', 'is_available', 'partners', 'bookings')
+        }
+
+        def suggest(group):
+            # Keep the one most in use: bookings, then partner rows, then active, then oldest.
+            return max(group, key=lambda t: (t['bookings'], t['partners'], t['is_available'], -t['id']))['id']
+
+        out = []
+        for g in groups:
+            rows = [stats[t['id']] for t in g]
+            keep = suggest(rows)
+            out.append({'suggested_keep': keep, 'merge': [r['id'] for r in rows if r['id'] != keep], 'tests': rows})
+        return Response({
+            "success": True,
+            "groups_count": len(out),
+            "groups": out,
+            "possible": [{'tests': [stats[a], stats[b]]} for a, b in possible],
+        }, status=status.HTTP_200_OK)
+
+
+class DiagnosticTestMergeView(APIView):
+    """
+    POST /api/admin/tests/merge/  {"keep": 12, "merge": [40, 57], "dry_run": true}
+
+    Folds duplicates into one master test. Each partner keeps its own code and prices
+    (its row moves to the kept test); packages and past bookings follow; duplicates are
+    hidden with merged_into set so old links still open the kept test. dry_run defaults to true.
+    """
+    permission_classes = [IsCatalogueAdmin]
+
+    def post(self, request, *args, **kwargs):
+        merge = request.data.get('merge')
+        if not isinstance(merge, (list, tuple)):
+            merge = [m for m in str(merge or '').split(',') if m.strip()]
+        try:
+            report = dedupe.merge_tests(request.data.get('keep'), merge,
+                                        dry_run=_flag(request.data.get('dry_run'), True))
+        except dedupe.MergeError as exc:
+            return Response({"success": False, "message": exc.message}, status=exc.status)
+        n = len(report['merged'])
+        verb = 'Would merge' if report['dry_run'] else 'Merged'
+        report['message'] = (f"{verb} {n} test(s) into {report['keep']['code']}: "
+                             f"{len(report['partner_codes_moved'])} partner code(s) moved, "
+                             f"{len(report['partner_conflicts'])} conflict(s) kept as-is.")
+        return Response({"success": True, **report}, status=status.HTTP_200_OK)

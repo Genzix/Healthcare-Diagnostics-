@@ -57,6 +57,17 @@ def api_root_view(request):
                 "terms_and_conditions": request.build_absolute_uri('/api/support/terms-conditions/'),
                 "contact_inquiry": request.build_absolute_uri('/api/support/contact/'),
             },
+            "doctors": {
+                "doctors": request.build_absolute_uri('/api/doctors/'),
+                "specializations": request.build_absolute_uri('/api/doctors/specializations/'),
+                "my_appointments": request.build_absolute_uri('/api/doctor-appointments/'),
+            },
+            "doctor_portal": {
+                "login": request.build_absolute_uri('/api/doctor/login/'),
+                "dashboard": request.build_absolute_uri('/api/doctor/dashboard/'),
+                "schedule": request.build_absolute_uri('/api/doctor/schedule/'),
+                "appointments": request.build_absolute_uri('/api/doctor/appointments/'),
+            },
             "partner_dashboard": {
                 "summary": request.build_absolute_uri('/api/partner/dashboard/summary/'),
                 "centre_profile": request.build_absolute_uri('/api/partner/centre-profile/'),
@@ -69,6 +80,9 @@ def api_root_view(request):
                 "users": request.build_absolute_uri('/api/admin/users/'),
                 "family_members": request.build_absolute_uri('/api/admin/family-members/'),
                 "bookings": request.build_absolute_uri('/api/admin/bookings/'),
+                "doctors": request.build_absolute_uri('/api/admin/doctors/'),
+                "specializations": request.build_absolute_uri('/api/admin/specializations/'),
+                "doctor_appointments": request.build_absolute_uri('/api/admin/doctor-appointments/'),
                 "django_admin": request.build_absolute_uri('/admin/'),
             }
         }

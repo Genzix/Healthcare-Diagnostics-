@@ -64,6 +64,7 @@ INSTALLED_APPS = [
     'diagnostics',
     'partners',
     'bookings',
+    'doctors',
 ]
 
 AUTH_USER_MODEL = 'accounts.User'
@@ -180,6 +181,8 @@ USE_TZ = True
 # long before it starts (time for the partner to accept and the collector to travel).
 BUSINESS_TIME_ZONE = os.getenv('BUSINESS_TIME_ZONE', 'Asia/Kolkata')
 BOOKING_LEAD_MINUTES = int(os.getenv('BOOKING_LEAD_MINUTES', '30'))
+# Patients can cancel / reschedule a doctor appointment until this long before it starts.
+DOCTOR_CANCEL_CUTOFF_MINUTES = int(os.getenv('DOCTOR_CANCEL_CUTOFF_MINUTES', '60'))
 
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'

@@ -452,6 +452,7 @@ class Notification(models.Model):
         ('SAMPLE_RECEIVED', 'Sample Received at Lab'),
         ('REPORT_DOWNLOADED', 'Report Downloaded'),
         ('BOOKING_CANCELLED', 'Booking Cancelled'),
+        ('DOCTOR_APPOINTMENT', 'Doctor Appointment'),
     )
 
     PUSH_STATUS_CHOICES = (

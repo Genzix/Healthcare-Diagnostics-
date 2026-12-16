@@ -1,0 +1,420 @@
+"""
+Business rules for doctor consultations. Views stay thin and call these.
+
+Booking safety:
+  * the doctor row is locked (SELECT ... FOR UPDATE) for the whole booking,
+    so two patients racing for one slot are served one after the other;
+  * the slot is re-computed from the live schedule inside that lock;
+  * a partial unique index on (doctor, date, start_time) for BOOKED rows
+    catches anything that still slips through.
+"""
+import datetime as dt
+import secrets
+import string
+
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.db import IntegrityError, transaction
+from django.utils import timezone
+
+from accounts.services import normalize_phone_number
+
+from .models import (
+    MODE_BOTH,
+    Doctor,
+    DoctorAppointment,
+    DoctorAvailability,
+    DoctorTimeOff,
+)
+from .scheduling import SlotEngine, window_covers
+
+User = get_user_model()
+
+A = DoctorAppointment
+
+MAX_WINDOWS_PER_DAY = 8
+PATIENT_MAX_RESCHEDULES = 2
+
+
+class AppointmentError(Exception):
+    def __init__(self, message, status=400, code='invalid'):
+        super().__init__(message)
+        self.message, self.status, self.code = message, status, code
+
+
+def cancel_cutoff_minutes():
+    return int(getattr(settings, 'DOCTOR_CANCEL_CUTOFF_MINUTES', 60))
+
+
+def _notify(user, title, message):
+    if user is None:
+        return
+    try:
+        from bookings.notifications import notify
+        notify(user, 'DOCTOR_APPOINTMENT', title, message, push=True)
+    except Exception:  # notifications must never break a booking
+        pass
+
+
+def _when(appt):
+    return f"{appt.date:%a %d %b} at {appt.start_time:%I:%M %p}".replace(' 0', ' ')
+
+
+def _age(dob):
+    if not dob:
+        return None
+    if isinstance(dob, str):
+        dob = dt.date.fromisoformat(dob)
+    today = timezone.localdate()
+    return today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Patient side
+# ─────────────────────────────────────────────────────────────────────
+
+def _check_patient_clash(patient, family_member, day, start, end, doctor, exclude_id=None):
+    mine = A.objects.filter(patient=patient, family_member=family_member, date=day, status=A.STATUS_BOOKED)
+    if exclude_id:
+        mine = mine.exclude(pk=exclude_id)
+    if mine.filter(doctor=doctor).exists():
+        raise AppointmentError(
+            f"{'This family member' if family_member else 'You'} already have an appointment with "
+            f"{doctor.display_name} on this day. Reschedule it instead of booking again.",
+            status=409, code='duplicate',
+        )
+    clash = mine.filter(start_time__lt=end, end_time__gt=start).select_related('doctor').first()
+    if clash:
+        raise AppointmentError(
+            f"This clashes with your {clash.start_time:%H:%M} appointment with {clash.doctor.display_name}.",
+            status=409, code='clash',
+        )
+
+
+def book_appointment(patient, *, doctor_id, date, start_time, mode, family_member_id=None, reason=''):
+    from accounts.models import FamilyMember
+
+    mode = (mode or '').upper()
+    family_member = None
+    if family_member_id:
+        family_member = FamilyMember.objects.filter(pk=family_member_id, user=patient).first()
+        if not family_member:
+            raise AppointmentError("Family member not found on your account.", status=404)
+
+    with transaction.atomic():
+        doctor = Doctor.objects.select_for_update().filter(pk=doctor_id).first()
+        if not doctor or not doctor.is_bookable:
+            raise AppointmentError("This doctor is not taking appointments right now.", status=404, code='unavailable')
+        if mode not in doctor.offered_modes():
+            raise AppointmentError(
+                f"{doctor.display_name} offers {', '.join(m.lower() for m in doctor.offered_modes())} consultations only.",
+                code='mode',
+            )
+
+        slot = SlotEngine(doctor, date).find(date, start_time, mode)
+        if not slot:
+            raise AppointmentError(
+                "Sorry, that slot is no longer available. Please pick another time.",
+                status=409, code='slot_taken',
+            )
+        _check_patient_clash(patient, family_member, date, slot['start_time'], slot['end_time'], doctor)
+
+        who = family_member or patient
+        try:
+            with transaction.atomic():
+                appt = A.objects.create(
+                    doctor=doctor,
+                    patient=patient,
+                    family_member=family_member,
+                    patient_name=(family_member.name if family_member else patient.get_full_name()) or str(patient.phone_number or ''),
+                    patient_phone=(family_member.contact_number if family_member else '') or patient.phone_number or '',
+                    patient_gender=getattr(who, 'gender', '') or '',
+                    patient_age=_age(getattr(who, 'date_of_birth', None)),
+                    date=date,
+                    start_time=slot['start_time'],
+                    end_time=slot['end_time'],
+                    mode=mode,
+                    fee=doctor.fee_for(mode),
+                    reason=(reason or '').strip()[:2000],
+                )
+        except IntegrityError:
+            raise AppointmentError(
+                "Sorry, that slot was just booked by someone else. Please pick another time.",
+                status=409, code='slot_taken',
+            )
+
+    _notify(patient, "Appointment confirmed",
+            f"Your {appt.get_mode_display().lower()} with {doctor.display_name} is booked for {_when(appt)}. Ref {appt.reference}.")
+    _notify(doctor.user, "New appointment",
+            f"{appt.patient_name} booked a {appt.get_mode_display().lower()} on {_when(appt)}.")
+    return appt
+
+
+def patient_can_change(appt, now=None):
+    """(allowed, reason) for a patient cancel / reschedule."""
+    if appt.status != A.STATUS_BOOKED:
+        return False, f"This appointment is {appt.get_status_display().lower()}."
+    now = now or timezone.now()
+    if appt.starts_at - now < dt.timedelta(minutes=cancel_cutoff_minutes()):
+        return False, f"Appointments can only be changed up to {cancel_cutoff_minutes()} minutes before they start."
+    return True, ''
+
+
+def cancel_appointment(appt, *, by, reason=''):
+    """by: 'PATIENT' | 'DOCTOR' | 'ADMIN'."""
+    with transaction.atomic():
+        appt = A.objects.select_for_update().select_related('doctor', 'doctor__user', 'patient').get(pk=appt.pk)
+        if by == 'PATIENT':
+            ok, why = patient_can_change(appt)
+            if not ok:
+                raise AppointmentError(why, status=409, code='locked')
+        elif appt.status != A.STATUS_BOOKED:
+            raise AppointmentError(f"This appointment is already {appt.get_status_display().lower()}.", status=409)
+
+        appt.status = A.STATUS_CANCELLED
+        appt.cancelled_by = by
+        appt.cancellation_reason = (reason or '').strip()[:255]
+        appt.cancelled_at = timezone.now()
+        if appt.payment_status == 'PAID':
+            appt.payment_status = 'REFUNDED'
+        appt.save(update_fields=['status', 'cancelled_by', 'cancellation_reason', 'cancelled_at', 'payment_status', 'updated_at'])
+
+    msg = f"Your appointment with {appt.doctor.display_name} on {_when(appt)} was cancelled"
+    if by == 'PATIENT':
+        _notify(appt.doctor.user, "Appointment cancelled", f"{appt.patient_name} cancelled the {_when(appt)} appointment.")
+    else:
+        _notify(appt.patient, "Appointment cancelled",
+                msg + (f" by the {'doctor' if by == 'DOCTOR' else 'clinic'}" ) + (f": {appt.cancellation_reason}." if appt.cancellation_reason else ". Please book another slot."))
+    return appt
+
+
+def reschedule_appointment(appt, *, date, start_time, mode=None, by='PATIENT'):
+    with transaction.atomic():
+        doctor = Doctor.objects.select_for_update().get(pk=appt.doctor_id)
+        appt = A.objects.select_for_update().get(pk=appt.pk)
+        if by == 'PATIENT':
+            ok, why = patient_can_change(appt)
+            if not ok:
+                raise AppointmentError(why, status=409, code='locked')
+            if appt.reschedule_count >= PATIENT_MAX_RESCHEDULES:
+                raise AppointmentError(
+                    f"An appointment can be rescheduled at most {PATIENT_MAX_RESCHEDULES} times. Cancel and book a new one instead.",
+                    status=409, code='limit',
+                )
+        elif appt.status != A.STATUS_BOOKED:
+            raise AppointmentError(f"This appointment is {appt.get_status_display().lower()}.", status=409)
+        if not doctor.is_bookable:
+            raise AppointmentError("This doctor is not taking appointments right now.", status=409)
+
+        mode = (mode or appt.mode).upper()
+        if mode not in doctor.offered_modes():
+            raise AppointmentError("That consultation type is not offered by this doctor.")
+
+        slot = SlotEngine(doctor, date, exclude_appointment_id=appt.pk).find(date, start_time, mode)
+        if not slot:
+            raise AppointmentError("That slot is not available. Please pick another time.", status=409, code='slot_taken')
+        _check_patient_clash(appt.patient, appt.family_member, date, slot['start_time'], slot['end_time'], doctor, exclude_id=appt.pk)
+
+        old = _when(appt)
+        appt.date, appt.start_time, appt.end_time = date, slot['start_time'], slot['end_time']
+        if mode != appt.mode:
+            appt.mode, appt.fee = mode, doctor.fee_for(mode)
+        if by == 'PATIENT':
+            appt.reschedule_count += 1
+        try:
+            with transaction.atomic():
+                appt.save()
+        except IntegrityError:
+            raise AppointmentError("That slot was just booked. Please pick another time.", status=409, code='slot_taken')
+
+    if by == 'PATIENT':
+        _notify(doctor.user, "Appointment rescheduled", f"{appt.patient_name} moved {old} to {_when(appt)}.")
+    else:
+        _notify(appt.patient, "Appointment rescheduled",
+                f"Your appointment with {doctor.display_name} moved from {old} to {_when(appt)}.")
+    return appt
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Doctor side
+# ─────────────────────────────────────────────────────────────────────
+
+def set_outcome(appt, *, status, notes=None, payment_status=None):
+    """Doctor marks a started appointment COMPLETED or NO_SHOW."""
+    status = (status or '').upper()
+    if status not in (A.STATUS_COMPLETED, A.STATUS_NO_SHOW):
+        raise AppointmentError("status must be COMPLETED or NO_SHOW (use cancel to cancel).")
+    with transaction.atomic():
+        appt = A.objects.select_for_update().get(pk=appt.pk)
+        if appt.status != A.STATUS_BOOKED:
+            raise AppointmentError(f"This appointment is already {appt.get_status_display().lower()}.", status=409)
+        if timezone.now() < appt.starts_at:
+            raise AppointmentError("You can only close an appointment once its start time has passed.", status=409)
+        appt.status = status
+        if status == A.STATUS_COMPLETED:
+            appt.completed_at = timezone.now()
+        if notes is not None:
+            appt.doctor_notes = notes
+        if payment_status:
+            appt.payment_status = payment_status
+        appt.save()
+    if status == A.STATUS_COMPLETED:
+        _notify(appt.patient, "Consultation completed",
+                f"Thanks for consulting {appt.doctor.display_name}. Hope you feel better soon!")
+    return appt
+
+
+def _upcoming_booked(doctor):
+    from partners.models import business_today
+    return A.objects.filter(doctor=doctor, status=A.STATUS_BOOKED, date__gte=business_today())
+
+
+def replace_schedule(doctor, windows):
+    """
+    Swap the doctor's whole weekly schedule for `windows`
+    (validated dicts: weekday, start_time, end_time, mode).
+
+    Existing appointments are kept. Returns the booked appointments that now
+    fall outside the schedule so the caller can warn the doctor.
+    """
+    duration = doctor.slot_duration_minutes
+    by_day = {}
+    for i, w in enumerate(windows):
+        s = dt.datetime.combine(dt.date.min, w['start_time'])
+        e = dt.datetime.combine(dt.date.min, w['end_time'])
+        if (e - s) < dt.timedelta(minutes=duration):
+            raise AppointmentError(
+                f"Window #{i + 1} ({w['start_time']:%H:%M}-{w['end_time']:%H:%M}) is shorter than one "
+                f"{duration}-minute consultation."
+            )
+        by_day.setdefault(w['weekday'], []).append(w)
+
+    for day, items in by_day.items():
+        if len(items) > MAX_WINDOWS_PER_DAY:
+            raise AppointmentError(f"At most {MAX_WINDOWS_PER_DAY} time windows per day.")
+        items.sort(key=lambda x: x['start_time'])
+        for a, b in zip(items, items[1:]):
+            if b['start_time'] < a['end_time']:
+                from .models import WEEKDAY_CHOICES
+                raise AppointmentError(
+                    f"{WEEKDAY_CHOICES[day][1]}: {a['start_time']:%H:%M}-{a['end_time']:%H:%M} overlaps "
+                    f"{b['start_time']:%H:%M}-{b['end_time']:%H:%M}."
+                )
+
+    with transaction.atomic():
+        Doctor.objects.select_for_update().filter(pk=doctor.pk).first()
+        DoctorAvailability.objects.filter(doctor=doctor).delete()
+        DoctorAvailability.objects.bulk_create([
+            DoctorAvailability(
+                doctor=doctor, weekday=w['weekday'], start_time=w['start_time'],
+                end_time=w['end_time'], mode=w.get('mode') or MODE_BOTH,
+            ) for w in windows
+        ])
+
+    return [a for a in _upcoming_booked(doctor) if not window_covers(windows, a)]
+
+
+def time_off_conflicts(doctor, start_date, end_date, start_time=None, end_time=None):
+    qs = A.objects.filter(doctor=doctor, status=A.STATUS_BOOKED, date__range=(start_date, end_date))
+    if start_time and end_time:
+        qs = qs.filter(start_time__lt=end_time, end_time__gt=start_time)
+    return list(qs.order_by('date', 'start_time'))
+
+
+def add_time_off(doctor, *, start_date, end_date, start_time=None, end_time=None, reason='', cancel_conflicting=False):
+    conflicts = time_off_conflicts(doctor, start_date, end_date, start_time, end_time)
+    if conflicts and not cancel_conflicting:
+        raise AppointmentError(
+            f"You have {len(conflicts)} appointment(s) in this period. Reschedule them first, "
+            f"or send cancel_conflicting=true to cancel them and notify the patients.",
+            status=409, code='conflicts',
+        )
+    with transaction.atomic():
+        off = DoctorTimeOff.objects.create(
+            doctor=doctor, start_date=start_date, end_date=end_date,
+            start_time=start_time, end_time=end_time, reason=(reason or '')[:200],
+        )
+        cancelled = [
+            cancel_appointment(a, by='DOCTOR', reason=reason or 'Doctor unavailable')
+            for a in conflicts
+        ]
+    return off, cancelled
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Accounts
+# ─────────────────────────────────────────────────────────────────────
+
+def generate_password(length=10):
+    alphabet = string.ascii_letters + string.digits
+    while True:
+        pw = ''.join(secrets.choice(alphabet) for _ in range(length))
+        if any(c.isdigit() for c in pw) and any(c.isalpha() for c in pw):
+            return pw
+
+
+def _phone_variants(raw):
+    clean = normalize_phone_number(raw)
+    if not clean:
+        return []
+    out = {clean}
+    if clean.startswith('+91'):
+        out.add(clean[3:])
+    elif not clean.startswith('+'):
+        out.add(f'+91{clean}')
+    return list(out)
+
+
+def find_user_by_login(identifier):
+    identifier = str(identifier or '').strip()
+    if not identifier:
+        return None
+    if '@' in identifier:
+        return User.objects.filter(email__iexact=identifier).first()
+    return User.objects.filter(phone_number__in=_phone_variants(identifier)).first()
+
+
+def provision_doctor_login(doctor, password=None):
+    """
+    Give `doctor` a login account (role DOCTOR), reusing an existing user with
+    the same phone / email. Returns (user, password_or_None): the password is
+    only returned when this call set it, so the admin can pass it on once.
+    """
+    if doctor.user_id:
+        return doctor.user, None
+    if not doctor.phone:
+        raise AppointmentError("A mobile number is needed to create the doctor's login.")
+
+    user = None
+    if doctor.phone:
+        user = User.objects.filter(phone_number__in=_phone_variants(doctor.phone)).first()
+    if not user and doctor.email:
+        user = User.objects.filter(email__iexact=doctor.email).first()
+
+    if user:
+        if hasattr(user, 'doctor_profile') and Doctor.objects.filter(user=user).exclude(pk=doctor.pk).exists():
+            raise AppointmentError("This phone / email already belongs to another doctor.", status=409)
+        if user.is_staff or user.is_superuser or user.role == 'ADMIN':
+            raise AppointmentError("This phone / email belongs to an admin account; use a different one.", status=409)
+        new_pw = None
+        if not user.has_usable_password():
+            new_pw = password or generate_password()
+            user.set_password(new_pw)
+        user.role = 'DOCTOR'
+        user.save()
+    else:
+        phone = normalize_phone_number(doctor.phone)
+        if phone and not phone.startswith('+'):
+            phone = f'+91{phone}'
+        new_pw = password or generate_password()
+        user = User.objects.create_user(
+            phone_number=phone or None,
+            email=doctor.email or None,
+            password=new_pw,
+            first_name=doctor.full_name,
+            role='DOCTOR',
+            is_phone_verified=bool(phone),
+        )
+    doctor.user = user
+    doctor.save(update_fields=['user'])
+    return user, new_pw
