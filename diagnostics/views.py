@@ -1,4 +1,6 @@
-from django.db.models import Q
+from collections import Counter
+
+from django.db.models import Count, Q
 from django.http import HttpResponse
 from rest_framework import status
 from rest_framework.parsers import FormParser, MultiPartParser
@@ -39,12 +41,11 @@ def _flag(value, default):
     return str(value).strip().lower() in ('1', 'true', 'yes', 'on')
 
 
-def _with_availability(kind, items, data, request):
+def _area_availability(kind, items, request):
     """
-    Patient catalogue: one row per master item, with how many labs sell it and the price range
-    across them (?city= / ?pincode= narrow it to nearby labs). Items no lab sells are hidden
-    once labs exist (or a location is given); ?include_unavailable=true shows them.
-    ?sort=price orders by the lowest lab price.
+    (availability, hide, partners) for the caller's ?city= / ?pincode=: the one rule that
+    decides which catalogue items a patient sees. The catalogue list and the category
+    counts both go through it, so a chip never promises tests the list then hides.
     """
     from partners import menu as partner_menu
 
@@ -53,6 +54,22 @@ def _with_availability(kind, items, data, request):
     partners = partner_menu.active_partners(city, pincode)
     avail = partner_menu.availability(kind, items, partners)
     hide = not _flag(qp.get('include_unavailable'), False) and bool(partners or city.strip() or pincode.strip())
+    return avail, hide, partners
+
+
+def _public_tests():
+    return DiagnosticTest.objects.filter(is_available=True, merged_into__isnull=True)
+
+
+def _with_availability(kind, items, data, request):
+    """
+    Patient catalogue: one row per master item, with how many labs sell it and the price range
+    across them (?city= / ?pincode= narrow it to nearby labs). Items no lab sells are hidden
+    once labs exist (or a location is given); ?include_unavailable=true shows them.
+    ?sort=price orders by the lowest lab price.
+    """
+    qp = request.query_params
+    avail, hide, partners = _area_availability(kind, items, request)
 
     rows = []
     for item, row in zip(items, data):
@@ -85,14 +102,36 @@ class CategoryListView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, *args, **kwargs):
-        categories = Category.objects.filter(is_active=True)
-        serializer = CategorySerializer(categories, many=True)
+        """
+        tests_count is what the patient catalogue would list for the category: available,
+        not merged into another test and, with ?listed=true, sold by a lab in the caller's
+        ?city= / ?pincode= (same rule as /api/tests/). total_tests counts every linked test.
+
+        ?listed=true  patient view: area-aware counts, empty categories dropped,
+                      biggest first. Without it every active category is returned (admin).
+        """
+        listed = _flag(request.query_params.get('listed'), False)
+        categories = list(
+            Category.objects.filter(is_active=True).annotate(
+                total_tests=Count('tests', distinct=True),
+                public_tests=Count('tests', filter=Q(tests__is_available=True, tests__merged_into__isnull=True), distinct=True),
+            )
+        )
+
+        if listed:
+            tests = list(_public_tests().filter(category__isnull=False))
+            avail, hide, partners = _area_availability('test', tests, request)
+            per_cat = Counter(t.category_id for t in tests if not hide or avail[t.pk]['labs'])
+            for c in categories:
+                c.public_tests = per_cat.get(c.pk, 0)
+            categories = sorted((c for c in categories if c.public_tests), key=lambda c: (-c.public_tests, c.name.lower()))
+            extra = {"labs_in_area": len(partners)}
+        else:
+            extra = {}
+
+        data = CategorySerializer(categories, many=True).data
         return Response(
-            {
-                "success": True,
-                "count": categories.count(),
-                "categories": serializer.data,
-            },
+            {"success": True, "count": len(data), **extra, "categories": data},
             status=status.HTTP_200_OK
         )
 
@@ -134,9 +173,7 @@ class DiagnosticTestListView(APIView):
             if is_avail is not None:
                 queryset = queryset.filter(is_available=is_avail.lower() in ['true', '1'])
         else:
-            queryset = DiagnosticTest.objects.filter(
-                is_available=True, merged_into__isnull=True,
-            ).select_related('category')
+            queryset = _public_tests().select_related('category')
 
         search = (request.query_params.get('search') or '').strip()
         if search:

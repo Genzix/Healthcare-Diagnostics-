@@ -331,3 +331,43 @@ class BulkImportTests(TestCase):
         res = self.client.get('/api/admin/tests/import/template/')
         self.assertEqual(res.status_code, 200)
         self.assertTrue(res.content.decode().startswith('code,name,category,sample_types'))
+
+
+class CategoryCountTests(TestCase):
+    """A category chip's count must equal what /api/tests/?category= then lists."""
+
+    def setUp(self):
+        from decimal import Decimal
+        from partners.test_menu import make_partner
+        self.client = APIClient()
+        self.bio = Category.objects.create(name='Biochemistry')
+        self.empty = Category.objects.create(name='Dihydrotestosterone')   # stray import row
+        mk = lambda code, **kw: DiagnosticTest.objects.create(
+            name=code, code=code, category=kw.pop('category', self.bio), description='',
+            base_price=Decimal('300'), **kw)
+        self.kept = mk('BC1')
+        mk('BC2')
+        mk('BC3', is_available=False)
+        mk('BC4', merged_into=self.kept)
+        mk('DHT', category=self.empty, is_available=False)
+        make_partner('Lab A')          # FULL menu, pincode 500081
+
+    def counts(self, **params):
+        res = self.client.get('/api/categories/', params)
+        self.assertEqual(res.status_code, 200)
+        return {c['name']: (c['tests_count'], c['total_tests']) for c in res.data['categories']}
+
+    def listed(self, **params):
+        return len(self.client.get('/api/tests/', {'category': self.bio.id, **params}).data['tests'])
+
+    def test_counts_only_listable_tests(self):
+        self.assertEqual(self.counts(), {'Biochemistry': (2, 4), 'Dihydrotestosterone': (0, 1)})
+
+    def test_listed_mode_matches_catalogue_and_drops_empty(self):
+        self.assertEqual(self.counts(listed='true'), {'Biochemistry': (2, 4)})
+        self.assertEqual(self.listed(), 2)
+
+    def test_listed_mode_follows_the_area(self):
+        self.assertEqual(self.counts(listed='true', pincode='500081'), {'Biochemistry': (2, 4)})
+        self.assertEqual(self.counts(listed='true', pincode='110001'), {})   # no lab there
+        self.assertEqual(self.listed(pincode='110001'), 0)

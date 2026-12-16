@@ -112,6 +112,11 @@ def _similar_text(name):
     return _key(_tokens(_PARENS.sub(r' \1 ', name)))
 
 
+def normalize(name):
+    """The canonical spelling key of a test name ("Sr. Creatinine Test" and "creatinine sr" agree)."""
+    return _similar_text(str(name or ''))
+
+
 class NameIndex:
     """In-memory index of catalogue names for strong / possible duplicate lookups."""
 

@@ -66,6 +66,7 @@ INSTALLED_APPS = [
     'bookings',
     'doctors',
     'ai_insights',
+    'prescriptions',
 ]
 
 AUTH_USER_MODEL = 'accounts.User'
@@ -203,6 +204,21 @@ AI_DOCTOR_ACCESS_MINUTES_BEFORE = int(os.getenv('AI_DOCTOR_ACCESS_MINUTES_BEFORE
 AI_DOCTOR_ACCESS_HOURS_AFTER = int(os.getenv('AI_DOCTOR_ACCESS_HOURS_AFTER', '24'))
 # Patients can cancel / reschedule a doctor appointment until this long before it starts.
 DOCTOR_CANCEL_CUTOFF_MINUTES = int(os.getenv('DOCTOR_CANCEL_CUTOFF_MINUTES', '60'))
+
+# Prescription upload -> Gemini reads the tests -> patient confirms -> cart (prescriptions app).
+# Without GEMINI_API_KEY uploads are stored with status DISABLED and read once a key is set.
+# Use a paid (billing-enabled) Gemini key: on the free tier Google may use the data to improve its models.
+GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
+GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-2.5-flash')
+GEMINI_BASE_URL = os.getenv('GEMINI_BASE_URL', 'https://generativelanguage.googleapis.com/v1beta')
+GEMINI_TIMEOUT = float(os.getenv('GEMINI_TIMEOUT', '60'))
+GEMINI_THINKING_BUDGET = os.getenv('GEMINI_THINKING_BUDGET', '0')   # '' = model default
+PRESCRIPTION_AI_ENABLED = os.getenv('PRESCRIPTION_AI_ENABLED', 'true').lower() in ('1', 'true', 'yes')
+PRESCRIPTION_RUN_MODE = os.getenv('PRESCRIPTION_RUN_MODE', 'thread')  # thread | sync | cron
+PRESCRIPTION_MAX_UPLOAD_MB = int(os.getenv('PRESCRIPTION_MAX_UPLOAD_MB', '10'))
+PRESCRIPTION_MAX_ATTEMPTS = int(os.getenv('PRESCRIPTION_MAX_ATTEMPTS', '3'))
+PRESCRIPTION_UPLOAD_RATE = os.getenv('PRESCRIPTION_UPLOAD_RATE', '20/hour')
+PRESCRIPTION_AUTOSELECT_CONFIDENCE = float(os.getenv('PRESCRIPTION_AUTOSELECT_CONFIDENCE', '0.7'))
 
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'

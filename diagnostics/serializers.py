@@ -30,11 +30,22 @@ class SampleTypesField(serializers.Field):
 
 
 class CategorySerializer(serializers.ModelSerializer):
-    tests_count = serializers.IntegerField(source='tests.count', read_only=True)
+    # Listable tests (see CategoryListView). Annotated by the list view; a lone category
+    # (e.g. the create response) is counted directly.
+    tests_count = serializers.SerializerMethodField()
+    total_tests = serializers.SerializerMethodField()
 
     class Meta:
         model = Category
-        fields = ['id', 'name', 'slug', 'description', 'icon', 'is_active', 'tests_count']
+        fields = ['id', 'name', 'slug', 'description', 'icon', 'is_active', 'tests_count', 'total_tests']
+
+    def get_tests_count(self, obj):
+        n = getattr(obj, 'public_tests', None)
+        return n if n is not None else obj.tests.filter(is_available=True, merged_into__isnull=True).count()
+
+    def get_total_tests(self, obj):
+        n = getattr(obj, 'total_tests', None)
+        return n if n is not None else obj.tests.count()
 
 
 class DiagnosticTestSerializer(serializers.ModelSerializer):
