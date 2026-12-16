@@ -356,7 +356,9 @@ def _message(rx, items):
     if s == Prescription.FAILED:
         if rx.attempts < _cfg('PRESCRIPTION_MAX_ATTEMPTS', 3):
             return 'We could not read it just now and will try again shortly.'
-        return 'We could not read this prescription. Please upload a clearer photo or search for your tests.'
+        # FAILED is always our side (AI provider error, quota, timeout): a blurry photo comes back
+        # NEEDS_REVIEW with legibility POOR instead, so don't blame the patient's photo here.
+        return 'Prescription reading is having trouble right now. Please try again in a few minutes or search for your tests.'
     if s == Prescription.CONFIRMED:
         return 'Tests added to your cart.'
     if rx.is_prescription is False:

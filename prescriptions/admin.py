@@ -12,7 +12,7 @@ class PrescriptionItemInline(admin.TabularInline):
 
 @admin.register(Prescription)
 class PrescriptionAdmin(admin.ModelAdmin):
-    list_display = ('id', 'user', 'status', 'is_prescription', 'legibility', 'attempts', 'created_at', 'confirmed_at')
+    list_display = ('id', 'user', 'status', 'is_prescription', 'legibility', 'attempts', 'last_error', 'created_at', 'confirmed_at')
     list_filter = ('status', 'legibility', 'is_prescription')
     search_fields = ('user__phone_number', 'file_sha256')
     readonly_fields = ('file_sha256', 'usage', 'model_name', 'prompt_version', 'created_at', 'updated_at')
