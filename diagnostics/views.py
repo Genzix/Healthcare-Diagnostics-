@@ -1,15 +1,42 @@
-from rest_framework import status
-from rest_framework.views import APIView
-from rest_framework.response import Response
-from rest_framework.permissions import AllowAny
 from django.db.models import Q
+from django.http import HttpResponse
+from rest_framework import status
+from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.permissions import AllowAny, BasePermission
+from rest_framework.response import Response
+from rest_framework.views import APIView
 
+from . import importer
 from .models import Category, DiagnosticTest, HealthPackage
+from .sample_types import parse_sample_types
 from .serializers import (
     CategorySerializer,
     DiagnosticTestSerializer,
     HealthPackageSerializer,
 )
+
+
+class IsCatalogueAdmin(BasePermission):
+    """Staff, superusers and users with role ADMIN (same rule as /api/admin/me/)."""
+    message = 'Only admins can import tests.'
+
+    def has_permission(self, request, view):
+        u = request.user
+        return bool(u and u.is_authenticated and (u.is_staff or u.is_superuser or getattr(u, 'role', '') == 'ADMIN'))
+
+
+def _is_admin_path(request):
+    return request.path.startswith('/api/admin/')
+
+
+def _ctx(request):
+    return {'include_internal': _is_admin_path(request)}
+
+
+def _flag(value, default):
+    if value in (None, ''):
+        return default
+    return str(value).strip().lower() in ('1', 'true', 'yes', 'on')
 
 
 class CategoryListView(APIView):
@@ -84,15 +111,20 @@ class DiagnosticTestListView(APIView):
             else:
                 queryset = queryset.filter(category__slug=category)
 
-        sample_type = request.query_params.get('sample_type')
+        # ?sample_type=BLOOD or ?sample_type=BLOOD,CSF -> tests accepting any of them
+        sample_type = request.query_params.get('sample_type') or request.query_params.get('sample_types')
         if sample_type:
-            queryset = queryset.filter(sample_type__iexact=sample_type)
+            codes, _ = parse_sample_types(sample_type)
+            match = Q()
+            for code in codes:
+                match |= Q(sample_type=code) | Q(sample_types__icontains=f'"{code}"')
+            queryset = queryset.filter(match) if codes else queryset.none()
 
         fasting = request.query_params.get('fasting')
         if fasting is not None:
             queryset = queryset.filter(fasting_required=fasting.lower() in ['true', '1'])
 
-        serializer = DiagnosticTestSerializer(queryset, many=True)
+        serializer = DiagnosticTestSerializer(queryset, many=True, context={'include_internal': is_admin_endpoint})
         return Response(
             {
                 "success": True,
@@ -104,7 +136,7 @@ class DiagnosticTestListView(APIView):
         )
 
     def post(self, request, *args, **kwargs):
-        serializer = DiagnosticTestSerializer(data=request.data)
+        serializer = DiagnosticTestSerializer(data=request.data, context=_ctx(request))
         if not serializer.is_valid():
             return Response(
                 {"success": False, "errors": serializer.errors, "message": "Failed to create diagnostic test."},
@@ -115,7 +147,7 @@ class DiagnosticTestListView(APIView):
             {
                 "success": True,
                 "message": f"Diagnostic test '{test.name}' created successfully.",
-                "test": DiagnosticTestSerializer(test).data,
+                "test": DiagnosticTestSerializer(test, context=_ctx(request)).data,
             },
             status=status.HTTP_201_CREATED
         )
@@ -136,7 +168,7 @@ class DiagnosticTestDetailView(APIView):
                 status=status.HTTP_404_NOT_FOUND
             )
 
-        serializer = DiagnosticTestSerializer(test)
+        serializer = DiagnosticTestSerializer(test, context=_ctx(request))
         return Response(
             {
                 "success": True,
@@ -154,7 +186,7 @@ class DiagnosticTestDetailView(APIView):
                 status=status.HTTP_404_NOT_FOUND
             )
 
-        serializer = DiagnosticTestSerializer(test, data=request.data)
+        serializer = DiagnosticTestSerializer(test, data=request.data, context=_ctx(request))
         if not serializer.is_valid():
             return Response(
                 {"success": False, "errors": serializer.errors, "message": "Failed to update test."},
@@ -165,7 +197,7 @@ class DiagnosticTestDetailView(APIView):
             {
                 "success": True,
                 "message": f"Diagnostic test '{updated_test.name}' updated successfully.",
-                "test": DiagnosticTestSerializer(updated_test).data,
+                "test": DiagnosticTestSerializer(updated_test, context=_ctx(request)).data,
             },
             status=status.HTTP_200_OK
         )
@@ -179,7 +211,7 @@ class DiagnosticTestDetailView(APIView):
                 status=status.HTTP_404_NOT_FOUND
             )
 
-        serializer = DiagnosticTestSerializer(test, data=request.data, partial=True)
+        serializer = DiagnosticTestSerializer(test, data=request.data, partial=True, context=_ctx(request))
         if not serializer.is_valid():
             return Response(
                 {"success": False, "errors": serializer.errors, "message": "Failed to update test."},
@@ -190,7 +222,7 @@ class DiagnosticTestDetailView(APIView):
             {
                 "success": True,
                 "message": f"Diagnostic test '{updated_test.name}' updated successfully.",
-                "test": DiagnosticTestSerializer(updated_test).data,
+                "test": DiagnosticTestSerializer(updated_test, context=_ctx(request)).data,
             },
             status=status.HTTP_200_OK
         )
@@ -371,3 +403,70 @@ class HealthPackageDetailView(APIView):
             status=status.HTTP_200_OK
         )
 
+
+
+class DiagnosticTestImportView(APIView):
+    """
+    POST /api/admin/tests/import/   (multipart)
+
+      file               .csv or .xlsx (required)
+      dry_run            true (default) -> preview only; false -> write
+      mode               upsert (default: create new, update existing by code) | create_only
+      create_categories  true (default) -> unknown category names are created
+      default_category   category id for rows without one (optional)
+      skip_invalid       true (default) -> import valid rows, report the rest;
+                         false -> import nothing if any row has errors
+
+    Always returns a per-row report: action (create | update | unchanged | skip | error),
+    errors, warnings and, for updates, the fields that change.
+    """
+    permission_classes = [IsCatalogueAdmin]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def post(self, request, *args, **kwargs):
+        upload = request.FILES.get('file')
+        if upload is None:
+            return Response({"success": False, "message": "Attach a .csv or .xlsx file in the 'file' field."},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        default_category = None
+        default_id = request.data.get('default_category')
+        if default_id not in (None, '', 'null'):
+            default_category = Category.objects.filter(pk=default_id).first() if str(default_id).isdigit() else None
+            if default_category is None:
+                return Response({"success": False, "message": "default_category does not exist.",
+                                 "errors": {"default_category": ["Unknown category."]}},
+                                status=status.HTTP_400_BAD_REQUEST)
+
+        dry_run = _flag(request.data.get('dry_run'), True)
+        try:
+            report = importer.run_import(
+                upload,
+                dry_run=dry_run,
+                mode=(request.data.get('mode') or 'upsert').strip().lower(),
+                create_categories=_flag(request.data.get('create_categories'), True),
+                default_category=default_category,
+                skip_invalid=_flag(request.data.get('skip_invalid'), True),
+            )
+        except importer.ImportFileError as exc:
+            return Response({"success": False, "message": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        except importer.ImportConflict as exc:
+            return Response({"success": False, "message": str(exc)}, status=status.HTTP_409_CONFLICT)
+
+        if dry_run:
+            s = report['summary']
+            report['message'] = (f"{s['create']} new, {s['update']} to update, {s['unchanged']} unchanged, "
+                                 f"{s['skip']} skipped, {s['error']} with errors.")
+        ok = dry_run or report.get('committed', False)
+        return Response({"success": ok, **report},
+                        status=status.HTTP_200_OK if ok else status.HTTP_400_BAD_REQUEST)
+
+
+class DiagnosticTestImportTemplateView(APIView):
+    """GET /api/admin/tests/import/template/ -> CSV with every supported column and two examples."""
+    permission_classes = [IsCatalogueAdmin]
+
+    def get(self, request, *args, **kwargs):
+        res = HttpResponse(importer.template_csv(), content_type='text/csv; charset=utf-8')
+        res['Content-Disposition'] = 'attachment; filename="test-import-template.csv"'
+        return res

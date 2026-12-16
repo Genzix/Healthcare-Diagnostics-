@@ -3,6 +3,8 @@ from .views import (
     CategoryListView,
     DiagnosticTestListView,
     DiagnosticTestDetailView,
+    DiagnosticTestImportView,
+    DiagnosticTestImportTemplateView,
     HealthPackageListView,
     HealthPackageDetailView,
 )
@@ -23,6 +25,8 @@ urlpatterns = [
 
     # Admin Management Endpoints
     path('api/admin/tests/', DiagnosticTestListView.as_view(), name='api_admin_tests_list_create'),
+    path('api/admin/tests/import/', DiagnosticTestImportView.as_view(), name='api_admin_tests_import'),
+    path('api/admin/tests/import/template/', DiagnosticTestImportTemplateView.as_view(), name='api_admin_tests_import_template'),
     path('api/admin/tests/<int:pk>/', DiagnosticTestDetailView.as_view(), name='api_admin_test_detail'),
     path('api/admin/packages/', HealthPackageListView.as_view(), name='api_admin_packages_list_create'),
     path('api/admin/packages/<int:pk>/', HealthPackageDetailView.as_view(), name='api_admin_package_detail'),

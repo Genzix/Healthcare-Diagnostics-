@@ -2,6 +2,31 @@ import re
 from decimal import Decimal
 from rest_framework import serializers
 from .models import Category, DiagnosticTest, HealthPackage
+from .sample_types import SAMPLE_TYPE_CODES, parse_sample_types
+
+LEGACY_MRP_TAG = re.compile(r'\[MRP:\s*([0-9.]+)\]')
+
+
+class SampleTypesField(serializers.Field):
+    """
+    Accepts ["BLOOD", "URINE"], "Blood, Urine" or a single legacy "BLOOD".
+    Always returns an ordered, de-duplicated list of codes (primary first).
+    """
+    default_error_messages = {
+        'empty': 'Choose at least one sample type.',
+        'unknown': 'Unknown sample type(s): {values}. Use one of: {choices}.',
+    }
+
+    def to_internal_value(self, data):
+        codes, unknown = parse_sample_types(data)
+        if unknown:
+            self.fail('unknown', values=', '.join(unknown), choices=', '.join(SAMPLE_TYPE_CODES))
+        if not codes:
+            self.fail('empty')
+        return codes
+
+    def to_representation(self, value):
+        return list(value or [])
 
 
 class CategorySerializer(serializers.ModelSerializer):
@@ -18,7 +43,10 @@ class DiagnosticTestSerializer(serializers.ModelSerializer):
     selling_price = serializers.DecimalField(source='base_price', max_digits=10, decimal_places=2, required=False, write_only=True)
     test_name = serializers.CharField(source='name', required=False, write_only=True)
     test_code = serializers.CharField(source='code', required=False, write_only=True)
-    mrp = serializers.SerializerMethodField()
+    sample_types = SampleTypesField(required=False)
+    sample_type = serializers.CharField(read_only=True)
+    mrp = serializers.DecimalField(max_digits=10, decimal_places=2, required=False, allow_null=True, min_value=Decimal('0'))
+    lab_price = serializers.DecimalField(max_digits=10, decimal_places=2, required=False, allow_null=True, min_value=Decimal('0'))
     discount = serializers.SerializerMethodField()
     status = serializers.SerializerMethodField()
     report_turnaround = serializers.CharField(required=False, write_only=True)
@@ -40,6 +68,8 @@ class DiagnosticTestSerializer(serializers.ModelSerializer):
             'category_name',
             'description',
             'sample_type',
+            'sample_types',
+            'sample_details',
             'fasting_required',
             'fasting_duration_hours',
             'turnaround_time_hours',
@@ -50,6 +80,7 @@ class DiagnosticTestSerializer(serializers.ModelSerializer):
             'price',
             'selling_price',
             'mrp',
+            'lab_price',
             'discount',
             'status',
             'is_available',
@@ -100,20 +131,11 @@ class DiagnosticTestSerializer(serializers.ModelSerializer):
             elif 'is_active' in data:
                 data['is_available'] = data['is_active']
 
-        # 5. Alias: sample_type normalization
-        st = str(data.get('sample_type', 'BLOOD')).strip().upper()
-        if 'BLOOD' in st:
-            data['sample_type'] = 'BLOOD'
-        elif 'URINE' in st:
-            data['sample_type'] = 'URINE'
-        elif 'STOOL' in st:
-            data['sample_type'] = 'STOOL'
-        elif 'SWAB' in st:
-            data['sample_type'] = 'SWAB'
-        elif 'SPUTUM' in st:
-            data['sample_type'] = 'SPUTUM'
-        elif st:
-            data['sample_type'] = 'OTHER'
+        # 5. Alias: legacy single `sample_type` feeds the `sample_types` list
+        if data.get('sample_types') in (None, '') and data.get('sample_type') not in (None, ''):
+            data['sample_types'] = data['sample_type']
+        if hasattr(data, 'getlist') and len(data.getlist('sample_types')) > 1:
+            data['sample_types'] = data.getlist('sample_types')   # multipart: repeated keys
 
         # 6. Alias: report_turnaround -> turnaround_time_hours
         if 'turnaround_time_hours' not in data and 'report_turnaround' in data:
@@ -136,14 +158,29 @@ class DiagnosticTestSerializer(serializers.ModelSerializer):
                 c_obj = Category.objects.create(name=cat)
             data['category'] = c_obj.id
 
-        # 8. Store custom MRP in description metadata if provided
-        mrp_val = data.get('mrp')
-        if mrp_val is not None:
-            desc = data.get('description', '')
-            if '[MRP:' not in desc:
-                data['description'] = f"{desc} [MRP: {mrp_val}]".strip()
+        # 8. Blank price fields mean "not set"
+        for key in ('mrp', 'lab_price'):
+            if key in data and data[key] in ('', None):
+                data[key] = None
 
         return super().to_internal_value(data)
+
+    def validate(self, attrs):
+        inst = self.instance
+        price = attrs.get('base_price', getattr(inst, 'base_price', None))
+        mrp = attrs['mrp'] if 'mrp' in attrs else getattr(inst, 'mrp', None)
+        if price is not None and mrp is not None and mrp < price:
+            raise serializers.ValidationError({'mrp': 'MRP cannot be lower than the selling price.'})
+        return attrs
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data['sample_types'] = instance.sample_types or ([instance.sample_type] if instance.sample_type else [])
+        data['mrp'] = self.get_mrp(instance)
+        # B2B pricing is internal: only admin views opt in.
+        if not self.context.get('include_internal'):
+            data.pop('lab_price', None)
+        return data
 
     def create(self, validated_data):
         validated_data.pop('featured', None)
@@ -156,8 +193,10 @@ class DiagnosticTestSerializer(serializers.ModelSerializer):
         return super().update(instance, validated_data)
 
     def get_mrp(self, obj):
+        if obj.mrp is not None:
+            return float(obj.mrp)
         if obj.description:
-            m = re.search(r'\[MRP:\s*([0-9.]+)\]', obj.description)
+            m = LEGACY_MRP_TAG.search(obj.description)
             if m:
                 try:
                     return float(m.group(1))
@@ -181,7 +220,7 @@ class DiagnosticTestSerializer(serializers.ModelSerializer):
 class DiagnosticTestSimpleSerializer(serializers.ModelSerializer):
     class Meta:
         model = DiagnosticTest
-        fields = ['id', 'name', 'code', 'sample_type', 'fasting_required', 'base_price']
+        fields = ['id', 'name', 'code', 'sample_type', 'sample_types', 'fasting_required', 'base_price']
 
 
 class HealthPackageSerializer(serializers.ModelSerializer):

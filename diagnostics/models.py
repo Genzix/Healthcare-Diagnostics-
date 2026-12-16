@@ -1,6 +1,8 @@
 from django.db import models
 from django.utils.text import slugify
 
+from .sample_types import SAMPLE_TYPE_CHOICES
+
 
 class Category(models.Model):
     name = models.CharField(max_length=100, unique=True)
@@ -25,14 +27,7 @@ class Category(models.Model):
 
 
 class DiagnosticTest(models.Model):
-    SAMPLE_TYPE_CHOICES = (
-        ('BLOOD', 'Blood'),
-        ('URINE', 'Urine'),
-        ('STOOL', 'Stool'),
-        ('SWAB', 'Swab'),
-        ('SPUTUM', 'Sputum'),
-        ('OTHER', 'Other'),
-    )
+    SAMPLE_TYPE_CHOICES = SAMPLE_TYPE_CHOICES
 
     name = models.CharField(max_length=200, db_index=True)
     code = models.CharField(max_length=50, unique=True, db_index=True)
@@ -44,7 +39,18 @@ class DiagnosticTest(models.Model):
         related_name='tests'
     )
     description = models.TextField()
+    # Primary sample type, kept equal to sample_types[0] for filters and older clients.
     sample_type = models.CharField(max_length=50, choices=SAMPLE_TYPE_CHOICES, default='BLOOD')
+    sample_types = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="All accepted sample types, primary first (e.g. [\"BLOOD\", \"CSF\"])",
+    )
+    sample_details = models.CharField(
+        max_length=255,
+        blank=True,
+        help_text="Specimen and volume as printed on the lab menu, e.g. 'Serum (1ml)'",
+    )
     fasting_required = models.BooleanField(default=False)
     fasting_duration_hours = models.PositiveIntegerField(
         default=0,
@@ -59,6 +65,14 @@ class DiagnosticTest(models.Model):
         help_text="Detailed preparation guidelines for the patient"
     )
     base_price = models.DecimalField(max_digits=10, decimal_places=2)
+    mrp = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        help_text="Maximum retail price shown struck through next to the selling price",
+    )
+    lab_price = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        help_text="Lab-to-lab (B2B) price. Internal: never shown to patients.",
+    )
     is_available = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -67,6 +81,20 @@ class DiagnosticTest(models.Model):
         verbose_name = 'Diagnostic Test'
         verbose_name_plural = 'Diagnostic Tests'
         ordering = ['name']
+
+    def sync_sample_type(self):
+        """Keep the primary `sample_type` and the `sample_types` list consistent."""
+        if self.sample_types:
+            self.sample_type = self.sample_types[0]
+        elif self.sample_type:
+            self.sample_types = [self.sample_type]
+
+    def save(self, *args, **kwargs):
+        self.sync_sample_type()
+        update_fields = kwargs.get('update_fields')
+        if update_fields is not None and ({'sample_type', 'sample_types'} & set(update_fields)):
+            kwargs['update_fields'] = set(update_fields) | {'sample_type', 'sample_types'}
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.name} ({self.code}) - ₹{self.base_price}"
