@@ -343,6 +343,7 @@ def test_brief(t):
         'id': t.id, 'name': t.name, 'code': t.code, 'price': str(t.base_price),
         'mrp': str(t.mrp) if t.mrp is not None else None, 'sample_type': t.sample_type,
         'fasting_required': t.fasting_required, 'fasting_duration_hours': t.fasting_duration_hours,
+        'preparation': t.preparation_instructions,
     }
 
 
