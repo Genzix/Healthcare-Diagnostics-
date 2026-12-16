@@ -299,7 +299,7 @@ class GeminiClientTests(TestCase):
 
     def ok(self, text, finish='STOP'):
         return self._res(body={'candidates': [{'content': {'parts': [{'text': text}]}, 'finishReason': finish}],
-                               'usageMetadata': {'totalTokenCount': 10}, 'modelVersion': 'gemini-2.5-flash'})
+                               'usageMetadata': {'totalTokenCount': 10}, 'modelVersion': 'gemini-3.8-flash'})
 
     @override_settings(GEMINI_API_KEY='k')
     def test_parses_and_sends_schema(self):
@@ -310,7 +310,7 @@ class GeminiClientTests(TestCase):
         self.assertEqual(body['generationConfig']['responseMimeType'], 'application/json')
         self.assertEqual(body['generationConfig']['thinkingConfig'], {'thinkingBudget': 0})
         self.assertEqual(post.call_args.kwargs['headers']['x-goog-api-key'], 'k')
-        self.assertTrue(post.call_args.args[0].endswith('/models/gemini-2.5-flash:generateContent'))
+        self.assertTrue(post.call_args.args[0].endswith(f'/models/{gemini.model_name()}:generateContent'))
 
     @override_settings(GEMINI_API_KEY='k')
     def test_retries_429_then_succeeds(self):

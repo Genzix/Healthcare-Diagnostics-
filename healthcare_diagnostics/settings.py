@@ -209,7 +209,7 @@ DOCTOR_CANCEL_CUTOFF_MINUTES = int(os.getenv('DOCTOR_CANCEL_CUTOFF_MINUTES', '60
 # Without GEMINI_API_KEY uploads are stored with status DISABLED and read once a key is set.
 # Use a paid (billing-enabled) Gemini key: on the free tier Google may use the data to improve its models.
 GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
-GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-2.5-flash')
+GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.8-flash')
 GEMINI_BASE_URL = os.getenv('GEMINI_BASE_URL', 'https://generativelanguage.googleapis.com/v1beta')
 GEMINI_TIMEOUT = float(os.getenv('GEMINI_TIMEOUT', '60'))
 GEMINI_THINKING_BUDGET = os.getenv('GEMINI_THINKING_BUDGET', '0')   # '' = model default

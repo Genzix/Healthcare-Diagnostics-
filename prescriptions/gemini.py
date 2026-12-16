@@ -2,7 +2,7 @@
 Thin Google Gemini client (native generateContent REST API, plain `requests`, no SDK).
 
     GEMINI_API_KEY          required: without it prescription reading reports DISABLED
-    GEMINI_MODEL            default gemini-2.5-flash
+    GEMINI_MODEL            default gemini-3.8-flash
     GEMINI_BASE_URL         default https://generativelanguage.googleapis.com/v1beta
     GEMINI_TIMEOUT          seconds per attempt, default 60
     GEMINI_THINKING_BUDGET  default 0 (off: reading a slip needs no reasoning and it costs
@@ -42,7 +42,7 @@ def is_configured():
 
 
 def model_name():
-    return _cfg('GEMINI_MODEL', 'gemini-2.5-flash')
+    return _cfg('GEMINI_MODEL', 'gemini-3.8-flash')
 
 
 def file_part(data, mime_type):
