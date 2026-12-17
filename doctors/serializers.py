@@ -192,6 +192,11 @@ class DoctorAdminSerializer(DoctorSelfSerializer):
                 qs = qs.exclude(pk=self.instance.pk)
             if qs.exists():
                 raise serializers.ValidationError("Another doctor already uses this mobile number.")
+            if self.instance:
+                from .services import login_phone_conflict
+                reason = login_phone_conflict(self.instance, value)
+                if reason:
+                    raise serializers.ValidationError(reason)
         return value
 
 

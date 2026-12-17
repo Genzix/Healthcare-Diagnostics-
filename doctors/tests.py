@@ -204,6 +204,36 @@ class AdminAndDoctorPortalTests(Base):
         self.assertEqual(c.get('/api/doctor/dashboard/').status_code, 200)
         self.assertEqual(len(c.get('/api/doctor/schedule/').data['days'][0]['windows']), 1)
 
+    def test_changing_doctor_phone_moves_their_login(self):
+        res = self.admin_create()
+        doc_id, pw = res.data['doctor']['id'], res.data['login']['password']
+        res = self.client.patch(f'/api/admin/doctors/{doc_id}/', {'phone': '9876500000'}, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertIn('+919876500000', res.data['message'])
+        self.assertEqual(res.data['doctor']['login']['phone_number'], '+919876500000')
+        login = lambda ph: APIClient().post('/api/doctor/login/', {'phone_number': ph, 'password': pw}, format='json')
+        self.assertEqual(login('9876500000').status_code, 200)
+        self.assertNotEqual(login('9876543210').status_code, 200)
+
+    def test_doctor_phone_cannot_take_another_accounts_login(self):
+        res = self.admin_create()
+        doc_id = res.data['doctor']['id']
+        res = self.client.patch(f'/api/admin/doctors/{doc_id}/', {'phone': self.patient.phone_number}, format='json')
+        self.assertEqual(res.status_code, 400, res.data)
+        doctor = Doctor.objects.get(pk=doc_id)
+        self.assertEqual(doctor.phone[-10:], '9876543210')
+        self.assertEqual(doctor.user.phone_number, '+919876543210')
+
+    def test_resaving_same_phone_fixes_out_of_sync_login(self):
+        res = self.admin_create()
+        doctor = Doctor.objects.get(pk=res.data['doctor']['id'])
+        doctor.user.phone_number = '+919876543299'  # drifted before the sync existed
+        doctor.user.save()
+        res = self.client.patch(f'/api/admin/doctors/{doctor.id}/', {'phone': doctor.phone}, format='json')
+        self.assertEqual(res.status_code, 200, res.data)
+        doctor.user.refresh_from_db()
+        self.assertEqual(doctor.user.phone_number, '+919876543210')
+
     def test_admin_endpoints_need_admin(self):
         self.client.force_authenticate(self.patient)
         self.assertEqual(self.client.get('/api/admin/doctors/').status_code, 403)

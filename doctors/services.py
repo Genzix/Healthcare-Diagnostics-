@@ -461,3 +461,41 @@ def provision_doctor_login(doctor, password=None):
     doctor.user = user
     doctor.save(update_fields=['user'])
     return user, new_pw
+
+
+def login_phone(raw):
+    """A doctor's phone as stored on their login account (+91 added to bare numbers)."""
+    phone = normalize_phone_number(raw)
+    if phone and not phone.startswith('+'):
+        phone = f'+91{phone}'
+    return phone
+
+
+def login_phone_conflict(doctor, raw):
+    """
+    Why `raw` can't become `doctor`'s login number, or None if it can.
+    Only matters once the doctor has a login; before that provisioning picks it up.
+    """
+    if not doctor.user_id or not raw:
+        return None
+    clash = User.objects.filter(phone_number__in=_phone_variants(raw)).exclude(pk=doctor.user_id).first()
+    if clash:
+        return "This mobile number is already used by another account, so it can't be the doctor's login."
+    return None
+
+
+def sync_login_phone(doctor):
+    """
+    Make the doctor's login number follow their profile number. Returns True if it changed.
+    The login is the same person's account, so a shared patient login moves with it.
+    """
+    user = doctor.user
+    phone = login_phone(doctor.phone)
+    if not user or not phone or user.phone_number == phone:
+        return False
+    reason = login_phone_conflict(doctor, phone)
+    if reason:
+        raise AppointmentError(reason, status=409)
+    user.phone_number = phone
+    user.save(update_fields=['phone_number'])
+    return True

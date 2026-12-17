@@ -10,6 +10,7 @@ import datetime as dt
 import math
 import re
 
+from django.db import transaction
 from django.db.models import Count, Q, Sum
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -815,7 +816,6 @@ class AdminDoctorListCreateView(APIView):
         }, 'doctors': data, 'results': data})
 
     def post(self, request):
-        from django.db import transaction
 
         data = _plain(request.data)
         password = (data.pop('password', '') or '').strip() or None
@@ -895,8 +895,15 @@ class AdminDoctorDetailView(APIView):
         if not s.is_valid():
             return invalid(s)
         old_status = doctor.status
-        doctor = s.save()
+        try:
+            with transaction.atomic():
+                doctor = s.save()
+                login_moved = 'phone' in data and services.sync_login_phone(doctor)
+        except AppointmentError as e:
+            return from_error(e)
         msg = 'Doctor updated.'
+        if login_moved:
+            msg = f"Doctor updated. Their login number is now {doctor.user.phone_number}."
         if old_status != doctor.status and doctor.status != Doctor.STATUS_ACTIVE:
             n = A.objects.filter(doctor=doctor, status=A.STATUS_BOOKED, date__gte=business_today()).count()
             msg = f"{doctor.display_name} is now hidden from the website."
