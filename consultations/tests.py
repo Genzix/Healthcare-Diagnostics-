@@ -165,8 +165,9 @@ class IncomingCallTests(Base):
     def test_polls_fast_only_around_a_video_consultation(self):
         self.assertEqual(self.as_patient().get(self.URL).data['poll_after'], services.POLL_SLOW)
         now = timezone.localtime(timezone=dt.timezone(dt.timedelta(hours=5, minutes=30)))
-        self.appt.date, self.appt.start_time = now.date(), (now + dt.timedelta(minutes=10)).time()
-        self.appt.end_time = (now + dt.timedelta(minutes=25)).time()
+        end = now + dt.timedelta(minutes=15)
+        self.appt.date, self.appt.start_time = now.date(), now.time().replace(microsecond=0)
+        self.appt.end_time = end.time() if end.date() == now.date() else dt.time(23, 59, 59)  # midnight-safe
         self.appt.save()
         self.assertEqual(self.as_patient().get(self.URL).data['poll_after'], services.POLL_FAST)
 
