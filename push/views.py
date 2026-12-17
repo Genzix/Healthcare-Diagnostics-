@@ -69,7 +69,7 @@ class PushTestView(APIView):
         if not cache.add(key, 1, timeout=20):
             return Response({'success': False, 'code': 'rate_limited', 'message': 'Wait a few seconds and try again.'}, status=429)
         portal = str(request.data.get('portal') or 'PATIENT').upper()
-        link = {'PARTNER': '/partner', 'DOCTOR': '/doctor', 'ADMIN': '/admin'}.get(portal, '/notifications')
+        link = {'PARTNER': '/partner', 'DOCTOR': '/doctor', 'ADMIN': '/admin'}.get(portal, '/profile#notifications')
         try:
             delivered = _backend().send(request.user, 'Notifications are on',
                                         'Updates from 1MinDoc will appear like this.',
