@@ -9,6 +9,7 @@ Booking safety:
     catches anything that still slips through.
 """
 import datetime as dt
+import logging
 import secrets
 import string
 
@@ -36,6 +37,8 @@ MAX_WINDOWS_PER_DAY = 8
 PATIENT_MAX_RESCHEDULES = 2
 
 
+logger = logging.getLogger(__name__)
+
 class AppointmentError(Exception):
     def __init__(self, message, status=400, code='invalid'):
         super().__init__(message)
@@ -46,14 +49,17 @@ def cancel_cutoff_minutes():
     return int(getattr(settings, 'DOCTOR_CANCEL_CUTOFF_MINUTES', 60))
 
 
-def _notify(user, title, message):
+def _notify(user, title, message, appt=None, to_doctor=False):
+    """Patient by default; to_doctor=True opens the doctor portal on the appointment's day."""
     if user is None:
         return
     try:
-        from bookings.notifications import notify
-        notify(user, 'DOCTOR_APPOINTMENT', title, message, push=True)
+        from bookings.notifications import DOCTOR, PATIENT, link_for, notify
+        audience = DOCTOR if to_doctor else PATIENT
+        link = link_for('DOCTOR_APPOINTMENT', audience, ref=appt.date.isoformat() if (appt and to_doctor) else None)
+        notify(user, 'DOCTOR_APPOINTMENT', title, message, audience=audience, link=link)
     except Exception:  # notifications must never break a booking
-        pass
+        logger.exception('appointment notification failed: %s', title)
 
 
 def _when(appt):
@@ -174,7 +180,8 @@ def book_appointment(patient, *, doctor_id, date, start_time, mode, family_membe
             f"Your {appt.get_mode_display().lower()} with {doctor.display_name} is booked for {_when(appt)}. Ref {appt.reference}.")
     shared = f" {len(reports)} lab report{'s' if len(reports) != 1 else ''} shared — they open 10 minutes before the slot." if reports else ''
     _notify(doctor.user, "New appointment",
-            f"{appt.patient_name} booked a {appt.get_mode_display().lower()} on {_when(appt)}.{shared}")
+            f"{appt.patient_name} booked a {appt.get_mode_display().lower()} on {_when(appt)}.{shared}",
+            appt=appt, to_doctor=True)
     return appt
 
 
@@ -209,8 +216,12 @@ def cancel_appointment(appt, *, by, reason=''):
 
     msg = f"Your appointment with {appt.doctor.display_name} on {_when(appt)} was cancelled"
     if by == 'PATIENT':
-        _notify(appt.doctor.user, "Appointment cancelled", f"{appt.patient_name} cancelled the {_when(appt)} appointment.")
+        _notify(appt.doctor.user, "Appointment cancelled", f"{appt.patient_name} cancelled the {_when(appt)} appointment.",
+                appt=appt, to_doctor=True)
     else:
+        if by == 'ADMIN':
+            _notify(appt.doctor.user, "Appointment cancelled",
+                    f"The clinic cancelled {appt.patient_name}'s {_when(appt)} appointment.", appt=appt, to_doctor=True)
         _notify(appt.patient, "Appointment cancelled",
                 msg + (f" by the {'doctor' if by == 'DOCTOR' else 'clinic'}" ) + (f": {appt.cancellation_reason}." if appt.cancellation_reason else ". Please book another slot."))
     return appt
@@ -256,7 +267,8 @@ def reschedule_appointment(appt, *, date, start_time, mode=None, by='PATIENT'):
             raise AppointmentError("That slot was just booked. Please pick another time.", status=409, code='slot_taken')
 
     if by == 'PATIENT':
-        _notify(doctor.user, "Appointment rescheduled", f"{appt.patient_name} moved {old} to {_when(appt)}.")
+        _notify(doctor.user, "Appointment rescheduled", f"{appt.patient_name} moved {old} to {_when(appt)}.",
+                appt=appt, to_doctor=True)
     else:
         _notify(appt.patient, "Appointment rescheduled",
                 f"Your appointment with {doctor.display_name} moved from {old} to {_when(appt)}.")

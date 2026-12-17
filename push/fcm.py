@@ -39,7 +39,7 @@ RETRIES = 2
 REMINDER_TTL = 60 * 60          # seconds
 DEFAULT_TTL = 24 * 60 * 60
 DEAD_TOKEN_CODES = {'UNREGISTERED', 'SENDER_ID_MISMATCH'}
-TIME_SENSITIVE = {'MEDICINE_REMINDER', 'BOOKING_REMINDER', 'OTP', 'DOCTOR_APPOINTMENT'}
+TIME_SENSITIVE = {'MEDICINE_REMINDER', 'BOOKING_REMINDER', 'OTP', 'DOCTOR_APPOINTMENT', 'APPOINTMENT_REMINDER', 'NEW_BOOKING'}
 
 _lock = threading.Lock()
 _creds = None
@@ -95,17 +95,15 @@ def _access_token(force=False):
 # ─────────────────────────────── message ───────────────────────────────
 
 def link_for(data):
-    """Where tapping the notification should open (a path in the web app)."""
-    kind = data.get('type', '')
-    if kind in ('MEDICINE_REMINDER', 'MEDICINE_REFILL'):
-        return '/profile#medicines'
-    if kind == 'DAILY_CHECKIN':
-        return '/dashboard'
-    if kind == 'DOCTOR_APPOINTMENT':
-        return '/appointments'
-    if data.get('booking_id'):
-        return f"/bookings/{data['booking_id']}"
-    return '/notifications'
+    """Where tapping the notification opens (a path in the web app); notify() normally sets data['link']."""
+    from bookings.notifications import link_for as _link
+    return _link(data.get('type', ''), data.get('audience') or 'PATIENT', ref=data.get('booking_id'))
+
+
+def _channel(kind):
+    """Android notification channel (users can tune each one in system settings)."""
+    from bookings.notifications import category_of
+    return 'reminders' if kind.startswith('MEDICINE') else category_of(kind).lower()
 
 
 def build_message(token, platform, title, body, data):
@@ -113,8 +111,8 @@ def build_message(token, platform, title, body, data):
     link = data.get('link') or link_for(data)
     base = (getattr(settings, 'PUSH_WEB_BASE_URL', '') or '').rstrip('/')
     ttl = REMINDER_TTL if kind in TIME_SENSITIVE else DEFAULT_TTL
-    # Same tag => the follow-up replaces the first reminder instead of stacking.
-    tag = f'{kind.lower()}' if kind else 'general'
+    # Same tag => the newer notification replaces the older one instead of stacking.
+    tag = data.get('tag') or (kind.lower() if kind else 'general')
     payload = {k: str(v) for k, v in {**data, 'title': title, 'body': body, 'link': link, 'tag': tag}.items() if v is not None}
     msg = {'token': token, 'data': payload}
     if platform == 'WEB':
@@ -124,7 +122,7 @@ def build_message(token, platform, title, body, data):
     else:
         msg['notification'] = {'title': title, 'body': body}
         msg['android'] = {'priority': 'high', 'ttl': f'{ttl}s', 'collapse_key': tag,
-                          'notification': {'tag': tag, 'channel_id': 'reminders' if kind.startswith('MEDICINE') else 'default'}}
+                          'notification': {'tag': tag, 'channel_id': _channel(kind)}}
         msg['apns'] = {'headers': {'apns-priority': '10', 'apns-expiration': str(int(time.time()) + ttl),
                                    'apns-collapse-id': tag},
                        'payload': {'aps': {'sound': 'default', 'thread-id': tag}}}

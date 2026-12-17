@@ -9,7 +9,7 @@ from django.utils import timezone
 
 from . import workflow as wf
 from .models import Booking, BookingItem, BookingStatusLog, Payment, Notification
-from .notifications import notify
+from .notifications import PARTNER, notify, notify_admins
 from diagnostics.models import DiagnosticTest, HealthPackage
 from partners.models import DiagnosticPartner, PartnerSlot, PartnerTestPricing, PartnerPackagePricing
 from accounts.models import FamilyMember
@@ -30,7 +30,7 @@ class WorkflowError(Exception):
         self.allowed = tuple(allowed)
 
 
-def send_system_notification(user, notification_type, title, message, booking=None, push=False):
+def send_system_notification(user, notification_type, title, message, booking=None, push=None):
     """Backward-compatible wrapper around notifications.notify()."""
     return notify(user, notification_type, title, message, booking=booking, push=push)
 
@@ -976,9 +976,10 @@ def process_advance_payment(booking: Booking, payment_mode='ONLINE', gateway_tra
            f"30% advance payment of ₹{advance_due} received for booking {locked.booking_id}. "
            "Your booking request is now awaiting partner confirmation.", booking=locked)
     if locked.partner.user_id:
-        notify(locked.partner.user, 'BOOKING_REMINDER', 'New Incoming Booking Request',
+        notify(locked.partner.user, 'NEW_BOOKING', 'New Incoming Booking Request',
                f"New booking request {locked.booking_id} from {locked.patient_name} awaiting your confirmation.",
-               booking=locked, push=True)
+               booking=locked, audience=PARTNER)
+    _alert_admins_new_booking([locked], 'advance paid')
     return payment, None
 
 
@@ -1139,9 +1140,10 @@ def choose_pay_at_collection(booking: Booking, user):
            f"Booking {locked.booking_id} is awaiting partner confirmation. Pay ₹{locked.total_amount} {where} "
            "(cash or UPI), or pay online any time after the lab confirms.", booking=locked)
     if locked.partner.user_id:
-        notify(locked.partner.user, 'BOOKING_REMINDER', 'New booking · pay at collection',
+        notify(locked.partner.user, 'NEW_BOOKING', 'New booking · pay at collection',
                f"New booking {locked.booking_id} from {locked.patient_name}. Collect ₹{locked.total_amount} {where}.",
-               booking=locked, push=True)
+               booking=locked, audience=PARTNER)
+    _alert_admins_new_booking([locked], 'pay at collection')
     return booking, None
 
 
@@ -1178,10 +1180,12 @@ def cancel_booking(booking: Booking, user, reason: str, actor_role=wf.PATIENT, n
     notify(locked.user, 'BOOKING_CANCELLED', 'Booking Cancelled',
            f"Booking {locked.booking_id} has been cancelled."
            + (f" A refund of ₹{locked.amount_paid} will be credited within 3-5 working days." if refunded else ""),
-           booking=locked)
+           booking=locked, push=actor_role != wf.PATIENT)   # the patient just did it: in-app is enough
     if previous != wf.AWAITING_ADVANCE_PAYMENT and locked.partner.user_id:
-        notify(locked.partner.user, 'BOOKING_CANCELLED', 'Booking Cancelled by Patient',
-               f"Booking {locked.booking_id} ({locked.patient_name}) was cancelled. Reason: {reason}", booking=locked)
+        by = 'Patient' if actor_role == wf.PATIENT else 'Admin'
+        notify(locked.partner.user, 'BOOKING_CANCELLED', f'Booking Cancelled by {by}',
+               f"Booking {locked.booking_id} ({locked.patient_name}) was cancelled. Reason: {reason}",
+               booking=locked, audience=PARTNER)
     return booking, None
 
 
@@ -1245,6 +1249,18 @@ def _when(b):
     return f"{b.booking_date:%d %b} at {b.slot_start_time:%H:%M}"
 
 
+def _alert_admins_new_booking(bookings, how, group_ref=''):
+    """Ops alert: a booking (or household order) was placed and now waits on the lab."""
+    lead = bookings[0]
+    labs = _by_partner(bookings)
+    lab_names = ', '.join(p.centre_name for p, _ in labs)
+    total = sum((b.total_amount for b in bookings), Decimal('0.00'))
+    what = f"Order {group_ref} ({len(bookings)} bookings)" if group_ref and len(bookings) > 1 else f"Booking {lead.booking_id}"
+    notify_admins('ADMIN_BOOKING', f"New booking · ₹{total}",
+                  f"{what} for {join_names(_patient_names(bookings))} at {lab_names}, {_when(lead)} ({how}).",
+                  booking=lead)
+
+
 @transaction.atomic
 def pay_group_advance(user, group_ref, payment_mode='ONLINE', gateway_transaction_id=None,
                       gateway_order=None, expected_amount=None, expected_booking_ids=None):
@@ -1277,10 +1293,11 @@ def pay_group_advance(user, group_ref, payment_mode='ONLINE', gateway_transactio
             title, body = f'New household booking · {len(mine)} patients', f"Order {group_ref}: {who} at one address, {_when(mine[0])}. "
         else:
             title, body = 'New booking received', f"Order {group_ref}: {who}, {_when(mine[0])}. "
-        notify(partner.user, 'BOOKING_REMINDER', title,
+        notify(partner.user, 'NEW_BOOKING', title,
                body + f"Booking{'s' if len(mine) > 1 else ''} {', '.join(b.booking_id for b in mine)} "
                f"await{'' if len(mine) > 1 else 's'} your confirmation.",
-               booking=mine[0], push=True)
+               booking=mine[0], audience=PARTNER)
+    _alert_admins_new_booking(pending, 'advance paid', group_ref=group_ref)
     return pending, payments
 
 
@@ -1313,10 +1330,11 @@ def choose_group_pay_at_collection(user, group_ref):
             continue
         share = sum((b.total_amount for b in mine), Decimal('0.00'))
         title = 'New household booking · pay at collection' if len(mine) > 1 else 'New booking · pay at collection'
-        notify(partner.user, 'BOOKING_REMINDER', title,
+        notify(partner.user, 'NEW_BOOKING', title,
                f"Order {group_ref}: {join_names(_patient_names(mine))}"
                f"{' at one address' if len(mine) > 1 else ''}, {_when(mine[0])}. Collect ₹{share} {where}.",
-               booking=mine[0], push=True)
+               booking=mine[0], audience=PARTNER)
+    _alert_admins_new_booking(pending, 'pay at collection', group_ref=group_ref)
     return pending
 
 
@@ -1338,13 +1356,13 @@ def cancel_group(user, group_ref, reason):
     notify(user, 'BOOKING_CANCELLED', 'Booking Cancelled',
            f"Order {group_ref} ({join_names(_patient_names(targets))}) has been cancelled."
            + (f" A refund of ₹{refunded} will be credited within 3-5 working days." if refunded else ""),
-           booking=lead)
+           booking=lead, push=False)   # the patient just did it
     for partner, mine in _by_partner(was_submitted):
         if partner.user_id:
             notify(partner.user, 'BOOKING_CANCELLED',
                    'Household booking cancelled by patient' if len(mine) > 1 else 'Booking cancelled by patient',
                    f"Order {group_ref}: {', '.join(b.booking_id for b in mine)} cancelled. Reason: {reason}",
-                   booking=mine[0])
+                   booking=mine[0], audience=PARTNER)
     return targets
 
 

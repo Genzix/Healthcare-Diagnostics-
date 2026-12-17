@@ -612,9 +612,16 @@ class NotificationSerializer(serializers.ModelSerializer):
             'is_read',
             'push_status',
             'created_at',
+            'audience',
+            'link',
         ]
 
     booking_ref = serializers.CharField(source='booking.booking_id', read_only=True, default=None)
+    link = serializers.SerializerMethodField()
+
+    def get_link(self, obj):
+        from .notifications import link_for
+        return obj.link or link_for(obj.notification_type, obj.audience, obj.booking)
 
 
 

@@ -457,6 +457,18 @@ class Notification(models.Model):
         ('DAILY_CHECKIN', 'Daily Check-in'),
         ('MEDICINE_REMINDER', 'Medicine Reminder'),
         ('MEDICINE_REFILL', 'Medicine Refill'),
+        ('NEW_BOOKING', 'New Booking (partner)'),
+        ('APPOINTMENT_REMINDER', 'Appointment Reminder'),
+        ('SUPPORT', 'Support'),
+        ('SUPPORT_INQUIRY', 'Support Question (admin)'),
+        ('PARTNER_SIGNUP', 'Partner Sign-up (admin)'),
+        ('ADMIN_BOOKING', 'New Booking (admin)'),
+    )
+    AUDIENCE_CHOICES = (
+        ('PATIENT', 'Patient app'),
+        ('PARTNER', 'Partner portal'),
+        ('DOCTOR', 'Doctor portal'),
+        ('ADMIN', 'Admin panel'),
     )
 
     PUSH_STATUS_CHOICES = (
@@ -483,6 +495,9 @@ class Notification(models.Model):
     title = models.CharField(max_length=200)
     message = models.TextField()
     is_read = models.BooleanField(default=False)
+    # Which portal the recipient acts in for this notification, and where tapping it goes.
+    audience = models.CharField(max_length=10, choices=AUDIENCE_CHOICES, default='PATIENT', db_index=True)
+    link = models.CharField(max_length=255, blank=True)
     push_status = models.CharField(max_length=20, choices=PUSH_STATUS_CHOICES, default='NOT_REQUESTED')
     push_error = models.CharField(max_length=255, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -491,6 +506,7 @@ class Notification(models.Model):
         verbose_name = 'Notification'
         verbose_name_plural = 'Notifications'
         ordering = ['-created_at']
+        indexes = [models.Index(fields=['user', 'audience', 'is_read', '-created_at'])]
 
     def __str__(self):
         return f"[{self.notification_type}] {self.user.phone_number}: {self.title}"

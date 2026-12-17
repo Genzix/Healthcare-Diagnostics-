@@ -569,12 +569,22 @@ class GatewayPaymentVerifyView(APIView):
         return _order_result(request, order)
 
 
+def _my_notifications(request):
+    """This user's notifications, for one portal when ?audience=PATIENT|PARTNER|DOCTOR|ADMIN is given."""
+    qs = Notification.objects.filter(user=request.user)
+    raw = request.query_params.get('audience') or (request.data.get('audience') if request.method == 'POST' else '')
+    audience = str(raw or '').upper()
+    if audience in dict(Notification.AUDIENCE_CHOICES):
+        qs = qs.filter(audience=audience)
+    return qs
+
+
 class NotificationListView(APIView):
-    """GET /api/notifications/?unread=1"""
+    """GET /api/notifications/?unread=1&audience=PARTNER"""
     permission_classes = [IsAuthenticated]
 
     def get(self, request, *args, **kwargs):
-        notifications = Notification.objects.filter(user=request.user).select_related('booking')
+        notifications = _my_notifications(request).select_related('booking')
         unread_count = notifications.filter(is_read=False).count()
         if request.query_params.get('unread') in ('1', 'true'):
             notifications = notifications.filter(is_read=False)
@@ -590,7 +600,7 @@ class NotificationMarkAllReadView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, *args, **kwargs):
-        updated = Notification.objects.filter(user=request.user, is_read=False).update(is_read=True)
+        updated = _my_notifications(request).filter(is_read=False).update(is_read=True)
         return Response({"success": True, "updated": updated, "message": "All notifications marked as read."})
 
 

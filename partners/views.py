@@ -577,6 +577,10 @@ class PartnerRegistrationView(APIView):
                         defaults={'city': partner.city, 'is_active': True}
                     )
 
+        from bookings.notifications import notify_admins
+        notify_admins('PARTNER_SIGNUP', 'New partner awaiting approval',
+                      f"{partner.centre_name}{f', {partner.city}' if partner.city else ''} applied to join as a diagnostic partner. "
+                      "Review the documents and approve or reject.", ref=partner.centre_name, exclude=user)
         detail_serializer = DiagnosticPartnerDetailSerializer(partner)
         return Response({
             "success": True,

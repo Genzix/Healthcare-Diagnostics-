@@ -1313,6 +1313,23 @@ class TermsConditionsView(APIView):
         }, status=status.HTTP_200_OK)
 
 
+def _notify_support_inquiry(user, name, phone, email, subject, message):
+    """Admins get the question (pushed); a signed-in patient gets an in-app receipt."""
+    from bookings.notifications import notify, notify_admins
+    who = name or phone or email or 'A visitor'
+    contact = ' · '.join(x for x in (phone, email) if x)
+    excerpt = message if len(message) <= 400 else message[:397] + '…'
+    notify_admins('SUPPORT_INQUIRY', f'New question: {subject}'[:200],
+                  f"{who}{f' ({contact})' if contact else ''} asked: {excerpt}", exclude=user)
+    if user is not None:
+        try:
+            notify(user, 'SUPPORT', 'We got your question',
+                   f'"{subject}" reached our support team. We reply during support hours (9AM – 9PM, Mon–Sat).',
+                   push=False, link='/profile')
+        except Exception:
+            pass
+
+
 class SupportContactInquiryView(APIView):
     """
     POST /api/support/contact/
@@ -1345,6 +1362,8 @@ class SupportContactInquiryView(APIView):
                 "VALUES (%s, %s, %s, %s, %s, %s)",
                 [user_id, name, phone, email, subject, message]
             )
+
+        _notify_support_inquiry(request.user if user_id else None, name, phone, email, subject, message)
 
         return Response({
             "success": True,

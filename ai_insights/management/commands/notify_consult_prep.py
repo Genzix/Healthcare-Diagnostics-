@@ -16,13 +16,14 @@ class Command(BaseCommand):
     help = 'Notify doctors that shared reports are open for an upcoming consultation.'
 
     def handle(self, *args, **opts):
-        from bookings.notifications import notify
+        from bookings.notifications import DOCTOR, link_for, notify
         n = 0
         for appt in consult.due_for_prep():
             count = appt.shared_bookings.count()
             notify(appt.doctor.user, 'DOCTOR_APPOINTMENT', 'Reports ready for your next consult',
                    f"{appt.patient_name} shared {count} lab report{'s' if count != 1 else ''} with an AI review "
-                   f"for {appt.start_time:%I:%M %p}. Open the appointment to review before you start.", push=True)
+                   f"for {appt.start_time:%I:%M %p}. Open the appointment to review before you start.",
+                   audience=DOCTOR, link=link_for('DOCTOR_APPOINTMENT', DOCTOR, ref=appt.date.isoformat()))
             appt.reports_prep_notified_at = timezone.now()
             appt.save(update_fields=['reports_prep_notified_at'])
             n += 1

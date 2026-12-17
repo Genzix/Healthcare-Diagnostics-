@@ -1101,7 +1101,7 @@ class HouseholdOrderTests(TestCase):
         self.assertEqual(self.slot.booked_count, 3)
         # One summary message for the patient, one for the lab — not one per person.
         self.assertEqual(Notification.objects.filter(user=self.user, notification_type='PAYMENT_RESULT').count(), before + 1)
-        self.assertEqual(Notification.objects.filter(user=self.partner_user, notification_type='BOOKING_REMINDER').count(), 1)
+        self.assertEqual(Notification.objects.filter(user=self.partner_user, notification_type='NEW_BOOKING', audience='PARTNER').count(), 1)
         # Paying twice is refused.
         again = self.client.post(f'/api/bookings/group/{ref}/pay-advance/', {}, format='json')
         self.assertEqual(again.status_code, 409)

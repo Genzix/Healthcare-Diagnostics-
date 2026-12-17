@@ -23,3 +23,38 @@ class PushDevice(models.Model):
 
     def __str__(self):
         return f'{self.platform} device · user {self.user_id}'
+
+
+class NotificationPreference(models.Model):
+    """
+    Push categories this user has turned off, per portal: ['PATIENT:MEDICINES', 'PARTNER:BOOKINGS'].
+    Keyed by portal because one account can be a patient *and* a partner: muting the lab's new-booking
+    alerts must not silence their own booking updates. In-app notifications are unaffected.
+    """
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='notification_preference')
+    muted = models.JSONField(default=list, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f'push prefs · user {self.user_id} · muted {self.muted}'
+
+    @classmethod
+    def muted_for(cls, user):
+        row = cls.objects.filter(user=user).only('muted').first()
+        return set(row.muted) if row else set()
+
+    @classmethod
+    def is_muted(cls, user, audience, category):
+        return f'{audience}:{category}' in cls.muted_for(user)
+
+
+class SentReminder(models.Model):
+    """
+    One row per reminder sent (e.g. 'booking:BK123:day-before'). Created *before* sending so two
+    overlapping cron runs can never send the same reminder twice.
+    """
+    key = models.CharField(max_length=120, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    def __str__(self):
+        return self.key

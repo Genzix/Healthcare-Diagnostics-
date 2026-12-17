@@ -166,7 +166,7 @@ class Step:
     notify_type: Optional[str] = None
     notify_title: Optional[str] = None
     notify_message: Optional[str] = None   # str.format(booking_id=, partner=)
-    push: bool = False
+    push: Optional[bool] = None   # None = the notification policy decides (bookings.notifications)
 
 
 _PARTNER_ADMIN = frozenset({PARTNER, ADMIN})
