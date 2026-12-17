@@ -190,6 +190,53 @@ def ring_patient(call_id):
     })
 
 
+# How long a call rings before the call service gives up (Exi: 60 s), plus slack for clock drift.
+RING_SECONDS = 60
+_RING_GRACE = 15
+
+
+def incoming_call(user):
+    """
+    The call ringing for this patient right now, or None. The app polls this so it rings
+    even when push is off, blocked or slow; push stays the fast path and the only one
+    that reaches a closed tab.
+    """
+    since = timezone.now() - dt.timedelta(seconds=RING_SECONDS + _RING_GRACE)
+    call = (ConsultationCall.objects.select_related('appointment__doctor')
+            .filter(appointment__patient=user, status=ConsultationCall.RINGING, created_at__gte=since)
+            .order_by('-created_at').first())
+    if call is None:
+        return None
+    appt = call.appointment
+    return {
+        'appointment_id': appt.pk, 'call_id': str(call.exi_call_id), 'call_type': call.call_type,
+        'doctor_name': appt.doctor.display_name, 'rang_at': call.created_at,
+        'expires_at': call.created_at + dt.timedelta(seconds=RING_SECONDS),
+    }
+
+
+POLL_FAST, POLL_SLOW = 4, 60
+
+
+def incoming_poll_after(user):
+    """
+    Seconds until the app should ask again: fast only while one of this patient's video
+    consultations is inside its call window (or about to be), slow the rest of the time.
+    """
+    from partners.models import business_today
+    today = business_today()
+    now = timezone.now()
+    soon = dt.timedelta(minutes=5)
+    appts = DoctorAppointment.objects.filter(
+        patient=user, mode=MODE_VIDEO, status=DoctorAppointment.STATUS_BOOKED,
+        date__range=(today - dt.timedelta(days=1), today + dt.timedelta(days=1)))
+    for appt in appts:
+        opens, closes = call_window(appt)
+        if opens - soon <= now <= closes:
+            return POLL_FAST
+    return POLL_SLOW
+
+
 def _stop_ringing(call):
     appt = call.appointment
     _push(appt.patient, appt.doctor.display_name, 'Call ended', {

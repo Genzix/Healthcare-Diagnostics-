@@ -8,6 +8,7 @@ from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from diagnostics.models import DiagnosticTest
@@ -134,6 +135,44 @@ class CallTests(Base):
         self.assertEqual(rec.call_args.kwargs['by'], f'user-{self.patient.pk}')
         r = self.as_patient().post(f'/api/doctor-appointments/{self.appt.pk}/call/recording/start/')
         self.assertEqual(r.status_code, 404)
+
+
+class IncomingCallTests(Base):
+    URL = '/api/consultations/incoming-call/'
+
+    def test_ringing_call_shows_for_that_patient_only(self):
+        self.assertIsNone(self.as_patient().get(self.URL).data['call'])
+        self.start()
+        call = self.as_patient().get(self.URL).data['call']
+        self.assertEqual(call['appointment_id'], self.appt.pk)
+        self.assertEqual(call['call_type'], 'video')
+        self.assertEqual(call['doctor_name'], self.doctor.display_name)
+        self.assertNotIn('token', json.dumps(call, default=str))
+        self.assertIsNone(self.as_patient(self.stranger).get(self.URL).data['call'])
+
+    def test_answered_or_stale_calls_stop_ringing(self):
+        self.start()
+        call = ConsultationCall.objects.get()
+        call.status = ConsultationCall.ACTIVE
+        call.save()
+        self.assertIsNone(self.as_patient().get(self.URL).data['call'])
+        call.status = ConsultationCall.RINGING
+        call.save()
+        ConsultationCall.objects.filter(pk=call.pk).update(created_at=timezone.now() - dt.timedelta(minutes=5))
+        self.assertIsNone(self.as_patient().get(self.URL).data['call'])
+
+    @override_settings(CONSULT_CALL_EARLY_MINUTES=15, CONSULT_CALL_LATE_MINUTES=120)
+    def test_polls_fast_only_around_a_video_consultation(self):
+        self.assertEqual(self.as_patient().get(self.URL).data['poll_after'], services.POLL_SLOW)
+        now = timezone.localtime(timezone=dt.timezone(dt.timedelta(hours=5, minutes=30)))
+        self.appt.date, self.appt.start_time = now.date(), (now + dt.timedelta(minutes=10)).time()
+        self.appt.end_time = (now + dt.timedelta(minutes=25)).time()
+        self.appt.save()
+        self.assertEqual(self.as_patient().get(self.URL).data['poll_after'], services.POLL_FAST)
+
+    def test_needs_login(self):
+        self.client.force_authenticate(None)
+        self.assertEqual(self.client.get(self.URL).status_code, 401)
 
 
 class WebhookTests(Base):

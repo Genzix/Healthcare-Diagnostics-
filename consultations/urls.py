@@ -24,5 +24,6 @@ urlpatterns = [
     path(P + 'prescriptions/<int:rx_id>/medicines/', v.PatientPrescriptionMedicinesView.as_view(), name='patient_rx_medicines'),
     path(P + 'recordings/<int:rec_id>/', v.PatientRecordingView.as_view(), name='patient_consult_recording'),
     # Exi
+    path('api/consultations/incoming-call/', v.PatientIncomingCallView.as_view(), name='patient_incoming_call'),
     path('api/exi/webhook/', v.ExiWebhookView.as_view(), name='exi_webhook'),
 ]

@@ -158,6 +158,17 @@ class PatientConsultationView(Base):
         return ok({'consultation': services.consultation_payload(_patient_appt(request, pk), for_doctor=False)})
 
 
+class PatientIncomingCallView(Base):
+    """GET /api/consultations/incoming-call/ -> {call: {...} | null, poll_after: seconds}.
+    Polled by the patient app while open; poll_after keeps it cheap outside consultation times."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        call = services.incoming_call(request.user)
+        poll_after = services.POLL_FAST if call else services.incoming_poll_after(request.user)
+        return ok({'call': call, 'poll_after': poll_after})
+
+
 class PatientCallJoinView(Base):
     """POST call/join/ — the patient tapped Accept (or "Join" in the appointment screen).
     Then: POST {participant_api}join/ with `Authorization: Participant <token>` -> LiveKit url + token."""
