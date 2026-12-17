@@ -69,6 +69,7 @@ INSTALLED_APPS = [
     'prescriptions',
     'medications',
     'push',
+    'consultations',
 ]
 
 AUTH_USER_MODEL = 'accounts.User'
@@ -221,6 +222,17 @@ PRESCRIPTION_MAX_UPLOAD_MB = int(os.getenv('PRESCRIPTION_MAX_UPLOAD_MB', '10'))
 PRESCRIPTION_MAX_ATTEMPTS = int(os.getenv('PRESCRIPTION_MAX_ATTEMPTS', '3'))
 PRESCRIPTION_UPLOAD_RATE = os.getenv('PRESCRIPTION_UPLOAD_RATE', '20/hour')
 PRESCRIPTION_AUTOSELECT_CONFIDENCE = float(os.getenv('PRESCRIPTION_AUTOSELECT_CONFIDENCE', '0.7'))
+
+# Video consultations run on Exi (consultations app; Exi_backend/integrations/README.md).
+# Key + webhook secret come from `manage.py create_integration_client` on Exi. Point it at /api/exi/webhook/.
+EXI_BASE_URL = os.getenv('EXI_BASE_URL', '')
+EXI_INTEGRATION_KEY = os.getenv('EXI_INTEGRATION_KEY', '')
+EXI_WEBHOOK_SECRET = os.getenv('EXI_WEBHOOK_SECRET', '')
+EXI_TIMEOUT = float(os.getenv('EXI_TIMEOUT', '10'))
+# The doctor can call from this long before the slot until this long after it.
+CONSULT_CALL_EARLY_MINUTES = int(os.getenv('CONSULT_CALL_EARLY_MINUTES', '15'))
+CONSULT_CALL_LATE_MINUTES = int(os.getenv('CONSULT_CALL_LATE_MINUTES', '120'))
+CONSULT_SUMMARY_RUN_MODE = os.getenv('CONSULT_SUMMARY_RUN_MODE', 'thread')  # thread | sync | off
 
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'

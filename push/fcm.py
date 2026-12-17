@@ -40,6 +40,9 @@ REMINDER_TTL = 60 * 60          # seconds
 DEFAULT_TTL = 24 * 60 * 60
 DEAD_TOKEN_CODES = {'UNREGISTERED', 'SENDER_ID_MISMATCH'}
 TIME_SENSITIVE = {'MEDICINE_REMINDER', 'BOOKING_REMINDER', 'OTP', 'DOCTOR_APPOINTMENT', 'APPOINTMENT_REMINDER', 'NEW_BOOKING'}
+# A ring is useless once the call has stopped ringing (Exi gives up after 60s).
+CALL_KINDS = {'INCOMING_CALL', 'CALL_ENDED'}
+CALL_TTL = 60
 
 _lock = threading.Lock()
 _creds = None
@@ -110,15 +113,19 @@ def build_message(token, platform, title, body, data):
     kind = str(data.get('type', ''))
     link = data.get('link') or link_for(data)
     base = (getattr(settings, 'PUSH_WEB_BASE_URL', '') or '').rstrip('/')
-    ttl = REMINDER_TTL if kind in TIME_SENSITIVE else DEFAULT_TTL
+    ttl = CALL_TTL if kind in CALL_KINDS else REMINDER_TTL if kind in TIME_SENSITIVE else DEFAULT_TTL
     # Same tag => the newer notification replaces the older one instead of stacking.
     tag = data.get('tag') or (kind.lower() if kind else 'general')
     payload = {k: str(v) for k, v in {**data, 'title': title, 'body': body, 'link': link, 'tag': tag}.items() if v is not None}
     msg = {'token': token, 'data': payload}
     if platform == 'WEB':
-        msg['webpush'] = {'headers': {'Urgency': 'high' if kind in TIME_SENSITIVE else 'normal', 'TTL': str(ttl)}}
+        msg['webpush'] = {'headers': {'Urgency': 'high' if kind in TIME_SENSITIVE | CALL_KINDS else 'normal', 'TTL': str(ttl)}}
         if base:
             msg['webpush']['data'] = {**payload, 'link': base + link}
+    elif kind in CALL_KINDS and platform == 'ANDROID':
+        # Data-only, high priority: the app itself shows the full-screen incoming-call UI
+        # (or takes it down), instead of the OS showing a plain notification.
+        msg['android'] = {'priority': 'high', 'ttl': f'{ttl}s'}
     else:
         msg['notification'] = {'title': title, 'body': body}
         msg['android'] = {'priority': 'high', 'ttl': f'{ttl}s', 'collapse_key': tag,

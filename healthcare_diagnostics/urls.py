@@ -32,6 +32,7 @@ urlpatterns = [
     path('', include('prescriptions.urls')),
     path('', include('medications.urls')),
     path('', include('push.urls')),
+    path('', include('consultations.urls')),
 ]
 
 if settings.DEBUG or getattr(settings, 'SERVE_MEDIA_LOCAL', True):
