@@ -2,7 +2,7 @@ import datetime as dt
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -212,3 +212,51 @@ class ReminderTests(TestCase):
         body = client.patch(f'/api/medications/{m.id}/', {'reminder_times': {'MORNING': None}}, format='json').json()
         self.assertFalse(body['medication']['reminders']['times'][0]['custom'])
         self.assertEqual(client.patch(f'/api/medications/{m.id}/', {'reminder_times': {'MORNING': '25:00'}}, format='json').status_code, 400)
+
+
+class CapturePush:
+    sent = []
+
+    def send(self, user, title, body, data=None):
+        CapturePush.sent.append((title, body))
+        return True
+
+
+@override_settings(PUSH_NOTIFICATION_BACKEND='medications.tests.CapturePush')
+class PrivateReminderTests(ReminderTests):
+    """hide_medicine_names: lock-screen text is generic, the in-app notification keeps the names."""
+
+    def setUp(self):
+        super().setUp()
+        CapturePush.sent = []
+
+    def run_at(self, h, m):
+        from . import reminders as r
+        with self.captureOnCommitCallbacks(execute=True):
+            r.send_due(self.at(h, m))
+
+    def test_names_hidden_on_device_by_default(self):
+        self.med(timing='AFTER_FOOD')
+        self.med(name='Pan 40', timing='AFTER_FOOD')
+        self.run_at(8, 46)
+        [(title, body)] = CapturePush.sent
+        self.assertEqual(title, 'Time for your morning medicines (2)')
+        self.assertNotIn('Dolo', title + body)
+        self.assertNotIn('Pan 40', title + body)
+        [n] = self.sent()
+        self.assertIn('Dolo 650', n.message)          # in-app keeps the details
+
+    def test_names_shown_when_turned_off(self):
+        self.cfg.hide_medicine_names = False
+        self.cfg.save()
+        self.med(timing='AFTER_FOOD')
+        self.run_at(8, 46)
+        self.assertIn('Dolo 650', CapturePush.sent[0][0])
+
+    def test_refill_push_is_private(self):
+        from . import reminders as r
+        self.med(dose_night=Decimal('1'), quantity=2)
+        with self.captureOnCommitCallbacks(execute=True):
+            r.send_refills()
+        self.assertEqual(CapturePush.sent[0][0], 'A medicine is running low')
+        self.assertIn('Dolo 650', self.sent('MEDICINE_REFILL')[0].title)

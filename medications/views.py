@@ -200,7 +200,8 @@ class MedicationTodayView(APIView):
 class ReminderSettingsSerializer(serializers.ModelSerializer):
     class Meta:
         model = ReminderSettings
-        fields = ('enabled', 'breakfast_time', 'lunch_time', 'dinner_time', 'bedtime', 'follow_up', 'refill_alerts')
+        fields = ('enabled', 'breakfast_time', 'lunch_time', 'dinner_time', 'bedtime', 'follow_up', 'refill_alerts',
+                  'hide_medicine_names')
 
     def validate(self, attrs):
         get = lambda k: attrs.get(k, getattr(self.instance, k))   # noqa: E731

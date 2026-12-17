@@ -144,6 +144,9 @@ class ReminderSettings(models.Model):
     bedtime = models.TimeField(default=dt.time(22, 30))
     follow_up = models.BooleanField(default=True, help_text='Nudge once more if a dose is still not ticked an hour later')
     refill_alerts = models.BooleanField(default=True)
+    # Push / lock-screen text says "Time for your morning medicines (2)" instead of the names.
+    # On by default: anyone can read a lock screen, and push text passes through the push provider.
+    hide_medicine_names = models.BooleanField(default=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     def __str__(self):

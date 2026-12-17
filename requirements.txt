@@ -17,6 +17,7 @@ dj-database-url>=2.3.0
 
 # Utilities & Networking
 requests>=2.28.1
+google-auth>=2.30  # FCM push (service-account OAuth)
 pillow>=10.4.0
 
 # Production Server & Static Files (Recommended for Deployment)

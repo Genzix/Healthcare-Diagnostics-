@@ -14,6 +14,9 @@ is taken:
 
 This only decides *when to remind*, from what the doctor wrote. It never suggests a medicine or a dose.
 
+Privacy: with ReminderSettings.hide_medicine_names (default on) the push / lock-screen text has no
+medicine names ("Time for your morning medicines (2)"); the in-app notification keeps the details.
+
 Sending (`python manage.py send_medication_reminders`, every 5 minutes):
   - Doses due at the same minute go out as ONE notification ("Morning medicines: Dolo 650, Pan 40").
   - Sent only inside SEND_WINDOW after the due time: a cron outage never floods stale reminders.
@@ -202,6 +205,22 @@ def follow_up_message(batch):
     return 'Did you take your medicine?', f'{_join(names)} was due at {_clock(batch.at)}. Mark it as taken so we stop reminding you.'
 
 
+def _count(n):
+    return f' ({n})' if n > 1 else ''
+
+
+def private_reminder_message(batch):
+    """Lock-screen text without medicine names."""
+    n = len(batch.doses)
+    what = f'{SLOT_NAMES[batch.slot].lower()} medicine' if batch.slot != ANY_SLOT else 'medicine'
+    return f'Time for your {what}{"s" if n > 1 else ""}{_count(n)}', f'Due at {_clock(batch.at)}. Open the app to see what to take.'
+
+
+def private_follow_up_message(batch):
+    n = len(batch.doses)
+    return 'Did you take your medicine?', f'{n} dose{"s" if n > 1 else ""} due at {_clock(batch.at)} not marked taken yet.'
+
+
 def _join(items):
     return items[0] if len(items) == 1 else ', '.join(items[:-1]) + ' and ' + items[-1]
 
@@ -228,6 +247,7 @@ def send_due(now=None, push=True):
     logs = {(r.medication_id, r.date, r.slot): r for r in MedicationReminder.objects.filter(
         medication_id__in={d.med.id for d, _ in pending}, date__in={d.day for d, _ in pending})}
 
+    cfgs = {d.med.user_id: cfg for d, cfg in cands}
     fresh, nudge = [], []
     for d, cfg in pending:
         log = logs.get((d.med.id, d.day, d.slot))
@@ -241,16 +261,18 @@ def send_due(now=None, push=True):
     for batch in _batch(fresh):
         batch.doses = [d for d in batch.doses if _claim(d)]
         if batch.doses:
+            private = private_reminder_message(batch) if cfgs[batch.user.pk].hide_medicine_names else None
             with transaction.atomic():
-                notify(batch.user, 'MEDICINE_REMINDER', *reminder_message(batch), push=push)
+                notify(batch.user, 'MEDICINE_REMINDER', *reminder_message(batch), push=push, push_text=private)
             sent['reminders'] += 1
     for batch in _batch(nudge):
         # Claim each follow-up with a conditional update so two runs can't both send it.
         batch.doses = [d for d in batch.doses if MedicationReminder.objects.filter(
             medication=d.med, date=d.day, slot=d.slot, follow_up_sent_at__isnull=True).update(follow_up_sent_at=now)]
         if batch.doses:
+            private = private_follow_up_message(batch) if cfgs[batch.user.pk].hide_medicine_names else None
             with transaction.atomic():
-                notify(batch.user, 'MEDICINE_REMINDER', *follow_up_message(batch), push=push)
+                notify(batch.user, 'MEDICINE_REMINDER', *follow_up_message(batch), push=push, push_text=private)
             sent['follow_ups'] += 1
     return sent
 
@@ -302,8 +324,11 @@ def send_refills(push=True):
                 continue
             days = st['days_left']
             when = 'today' if days == 0 else 'tomorrow' if days == 1 else f'in about {days} days'
+            private = ('A medicine is running low', f'By your ticks, one of your medicines runs out {when}. Open the app to see which.') \
+                if cfg.hide_medicine_names else None
             notify(m.user, 'MEDICINE_REFILL', f'{m.name} is running low',
-                   f'By your ticks, {m.name} runs out {when}. Refill it if your doctor wants you to continue.', push=push)
+                   f'By your ticks, {m.name} runs out {when}. Refill it if your doctor wants you to continue.',
+                   push=push, push_text=private)
         sent += 1
     return sent
 

@@ -37,7 +37,7 @@ def _backend():
     return import_string(path)()
 
 
-def _deliver_push(notification_id):
+def _deliver_push(notification_id, push_title=None, push_body=None):
     notif = Notification.objects.select_related('user', 'booking').filter(pk=notification_id).first()
     if not notif:
         return
@@ -45,7 +45,7 @@ def _deliver_push(notification_id):
     if notif.booking_id:
         data.update(booking_id=notif.booking.booking_id, booking_pk=notif.booking_id)
     try:
-        sent = _backend().send(notif.user, notif.title, notif.message, data)
+        sent = _backend().send(notif.user, push_title or notif.title, push_body or notif.message, data)
         notif.push_status = 'SENT' if sent else 'SKIPPED'
         notif.push_error = ''
     except Exception as exc:  # a push outage must never fail the booking update
@@ -55,8 +55,12 @@ def _deliver_push(notification_id):
     notif.save(update_fields=['push_status', 'push_error'])
 
 
-def notify(user, notification_type, title, message, booking=None, push=False):
-    """Create an in-app notification; optionally queue a push for after commit."""
+def notify(user, notification_type, title, message, booking=None, push=False, push_text=None):
+    """
+    Create an in-app notification; optionally queue a push for after commit.
+    push_text=(title, body) replaces the text on the device (lock screen) only, e.g. to keep
+    medicine names out of it; the in-app notification keeps the full message.
+    """
     if user is None:
         return None
     notif = Notification.objects.create(
@@ -68,5 +72,6 @@ def notify(user, notification_type, title, message, booking=None, push=False):
         push_status='PENDING' if push else 'NOT_REQUESTED',
     )
     if push:
-        transaction.on_commit(lambda: _deliver_push(notif.pk))
+        pt, pb = push_text or (None, None)
+        transaction.on_commit(lambda: _deliver_push(notif.pk, pt, pb))
     return notif

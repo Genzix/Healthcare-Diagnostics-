@@ -68,6 +68,7 @@ INSTALLED_APPS = [
     'ai_insights',
     'prescriptions',
     'medications',
+    'push',
 ]
 
 AUTH_USER_MODEL = 'accounts.User'
@@ -343,3 +344,15 @@ if len(sys.argv) > 1 and sys.argv[1] == 'test':
     PAYMENT_GATEWAY = 'simulated'
     LOGGING['loggers']['bookings']['level'] = 'CRITICAL'
 
+
+
+# ─── Push notifications (FCM HTTP v1) ───
+# Firebase console → Project settings → Service accounts → Generate new private key.
+# Give the JSON as a file path or inline (raw or base64). Without it pushes are logged and skipped.
+FCM_SERVICE_ACCOUNT_FILE = os.getenv('FCM_SERVICE_ACCOUNT_FILE', '')
+FCM_SERVICE_ACCOUNT_JSON = os.getenv('FCM_SERVICE_ACCOUNT_JSON', '')
+FCM_PROJECT_ID = os.getenv('FCM_PROJECT_ID', '')
+PUSH_WEB_BASE_URL = os.getenv('PUSH_WEB_BASE_URL', '')   # e.g. https://app.1mindoc.com — absolute links in web pushes
+PUSH_NOTIFICATION_BACKEND = os.getenv('PUSH_NOTIFICATION_BACKEND') or (
+    'push.fcm.FCMPushBackend' if (FCM_SERVICE_ACCOUNT_FILE or FCM_SERVICE_ACCOUNT_JSON)
+    else 'bookings.notifications.LoggingPushBackend')
