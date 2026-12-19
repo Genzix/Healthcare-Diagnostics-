@@ -7,6 +7,8 @@ Doctor portal   /api/doctor/appointments/<pk>/consultation/            GET   eve
                 /api/doctor/appointments/<pk>/call/end/                POST
                 /api/doctor/appointments/<pk>/call/recording/<start|stop>/
                 /api/doctor/appointments/<pk>/call/transcript/<start|stop>/
+                /api/doctor/appointments/<pk>/call/draft/              POST  {lines} -> prescription draft so far
+                /api/doctor/appointments/<pk>/patient-history/         GET   earlier visits to this doctor
                 /api/doctor/appointments/<pk>/prescriptions/           POST  send a prescription (in the call or after)
                 /api/doctor/appointments/<pk>/recordings/<id>/         GET   fresh download URL
 Patient         /api/doctor-appointments/<pk>/consultation/            GET
@@ -30,7 +32,7 @@ from rest_framework.views import APIView
 from doctors.models import DoctorAppointment
 from doctors.views import IsDoctor
 
-from . import exi, services
+from . import exi, history, services
 from .models import ConsultationCall, ConsultationPrescription, ConsultationRecording, ExiWebhookDelivery
 from .services import ConsultationError
 
@@ -121,6 +123,23 @@ class DoctorCallToggleView(Base):
     def post(self, request, pk, what, action):
         call = _live(_doctor_appt(request, pk))
         return ok({'result': services.toggle(call, what, action, 'doctor')})
+
+
+class DoctorCallDraftView(Base):
+    """POST call/draft/ {"lines": [{"speaker": "doctor"|"patient", "text": "..."}]}
+    -> {notes: {chief_complaint, …, draft: {diagnosis, advice, follow_up_date, medicines, tests, unmatched_tests}}}
+    Only while the call is on and being transcribed; at most once every few seconds (429 too_soon)."""
+    permission_classes = [IsDoctor]
+
+    def post(self, request, pk):
+        return ok({'notes': services.live_draft(_live(_doctor_appt(request, pk)), request.data.get('lines'))})
+
+
+class DoctorPatientHistoryView(Base):
+    permission_classes = [IsDoctor]
+
+    def get(self, request, pk):
+        return ok({'history': history.patient_history(_doctor_appt(request, pk))})
 
 
 class DoctorPrescriptionView(Base):

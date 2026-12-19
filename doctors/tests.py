@@ -107,6 +107,17 @@ class BookingTests(Base):
         slots = self.client.get(f'/api/doctors/{self.doctor.id}/slots/?date={self.day}').data['slots']
         self.assertNotIn('10:00', [s['start_time'] for s in slots])
 
+    def test_health_card_is_shared_only_when_asked_and_only_your_own(self):
+        res = self.book()
+        self.assertFalse(res.data['appointment']['health_card_shared'])
+        res = self.book(user=self.other_patient, start='10:30', share_health_card=True)
+        self.assertEqual(res.status_code, 201, res.data)
+        self.assertTrue(res.data['appointment']['health_card_shared'])
+        from accounts.models import FamilyMember
+        m = FamilyMember.objects.create(user=self.other_patient, name='Asha', relationship='CHILD', gender='FEMALE')
+        res = self.book(user=self.other_patient, start='10:45', share_health_card=True, family_member_id=m.pk)
+        self.assertEqual((res.status_code, res.data['code']), (400, 'health_card_not_shareable'))
+
     def test_double_booking_rejected(self):
         self.assertEqual(self.book().status_code, 201)
         res = self.book(user=self.other_patient)

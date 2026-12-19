@@ -327,13 +327,14 @@ class DoctorSlotsView(APIView):
 # ═════════════════════════════════════════════════════════════════════
 
 def _patient_appts(user):
-    return A.objects.filter(patient=user).select_related('doctor').prefetch_related('doctor__specializations', 'shared_bookings__items')
+    return A.objects.filter(patient=user).select_related('doctor', 'patient').prefetch_related('doctor__specializations', 'shared_bookings__items')
 
 
 class PatientAppointmentListCreateView(APIView):
     """
     GET  /api/doctor-appointments/?scope=upcoming|past|all
-    POST /api/doctor-appointments/  {doctor_id, date, start_time, mode, family_member_id?, reason?}
+    POST /api/doctor-appointments/  {doctor_id, date, start_time, mode, family_member_id?, reason?,
+                                      booking_ids?, share_health_card?}
     """
     permission_classes = [IsAuthenticated]
 
@@ -385,6 +386,23 @@ class PatientAppointmentCancelView(APIView):
         except AppointmentError as e:
             return from_error(e)
         return ok({'message': 'Appointment cancelled.',
+                   'appointment': AppointmentSerializer(appt, context={'request': request}).data})
+
+
+class PatientHealthCardShareView(APIView):
+    """POST /api/doctor-appointments/<pk>/health-card/  {share: true|false}"""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        appt = get_object_or_404(_patient_appts(request.user), pk=pk)
+        share = request.data.get('share')
+        if not isinstance(share, bool):
+            return fail("share must be true or false.")
+        try:
+            appt = services.set_health_card_sharing(appt, share)
+        except AppointmentError as e:
+            return from_error(e)
+        return ok({'message': 'Health card shared with your doctor.' if share else 'Health card is no longer shared.',
                    'appointment': AppointmentSerializer(appt, context={'request': request}).data})
 
 

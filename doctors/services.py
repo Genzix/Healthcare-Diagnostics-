@@ -121,7 +121,8 @@ def shareable_reports(patient, family_member, booking_ids):
     return rows
 
 
-def book_appointment(patient, *, doctor_id, date, start_time, mode, family_member_id=None, reason='', booking_ids=None):
+def book_appointment(patient, *, doctor_id, date, start_time, mode, family_member_id=None, reason='', booking_ids=None,
+                     share_health_card=False):
     from accounts.models import FamilyMember
 
     mode = (mode or '').upper()
@@ -130,6 +131,8 @@ def book_appointment(patient, *, doctor_id, date, start_time, mode, family_membe
         family_member = FamilyMember.objects.filter(pk=family_member_id, user=patient).first()
         if not family_member:
             raise AppointmentError("Family member not found on your account.", status=404)
+    if share_health_card and family_member:
+        raise AppointmentError(FAMILY_CARD, code='health_card_not_shareable')
     reports = shareable_reports(patient, family_member, booking_ids)
 
     with transaction.atomic():
@@ -167,6 +170,7 @@ def book_appointment(patient, *, doctor_id, date, start_time, mode, family_membe
                     mode=mode,
                     fee=doctor.fee_for(mode),
                     reason=(reason or '').strip()[:2000],
+                    health_card_shared_at=timezone.now() if share_health_card else None,
                 )
                 if reports:
                     appt.shared_bookings.set(reports)
@@ -182,6 +186,32 @@ def book_appointment(patient, *, doctor_id, date, start_time, mode, family_membe
     _notify(doctor.user, "New appointment",
             f"{appt.patient_name} booked a {appt.get_mode_display().lower()} on {_when(appt)}.{shared}",
             appt=appt, to_doctor=True)
+    return appt
+
+
+FAMILY_CARD = "The health card is your own, so it can't be shared for a family member's appointment."
+
+
+def _is_for_account_holder(appt):
+    """family_member is blanked when the member is deleted, so the name has to match too."""
+    return appt.family_member_id is None and appt.patient_name in (
+        appt.patient.get_full_name(), str(appt.patient.phone_number or ''))
+
+
+def can_share_health_card(appt):
+    from ai_insights.consult import access_window
+    return _is_for_account_holder(appt) and access_window(appt)['state'] in ('NOT_YET', 'OPEN')
+
+
+def set_health_card_sharing(appt, share):
+    """The patient gives or withdraws consent. Withdrawing always works and takes effect at once."""
+    if share and not _is_for_account_holder(appt):
+        raise AppointmentError(FAMILY_CARD, code='health_card_not_shareable')
+    if share and not can_share_health_card(appt):
+        raise AppointmentError("This consultation is over, so there is nothing to share.", status=409, code='closed')
+    if share != (appt.health_card_shared_at is not None):
+        appt.health_card_shared_at = timezone.now() if share else None
+        appt.save(update_fields=['health_card_shared_at', 'updated_at'])
     return appt
 
 

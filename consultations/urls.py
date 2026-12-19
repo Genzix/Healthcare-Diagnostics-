@@ -13,6 +13,8 @@ urlpatterns = [
     path(D + 'call/end/', v.DoctorCallEndView.as_view(), name='doctor_call_end'),
     re_path(r'^api/doctor/appointments/(?P<pk>\d+)/call/(?P<what>recording|transcript)/(?P<action>start|stop)/$',
             v.DoctorCallToggleView.as_view(), name='doctor_call_toggle'),
+    path(D + 'call/draft/', v.DoctorCallDraftView.as_view(), name='doctor_call_draft'),
+    path(D + 'patient-history/', v.DoctorPatientHistoryView.as_view(), name='doctor_patient_history'),
     path(D + 'prescriptions/', v.DoctorPrescriptionView.as_view(), name='doctor_consult_prescriptions'),
     path(D + 'recordings/<int:rec_id>/', v.DoctorRecordingView.as_view(), name='doctor_consult_recording'),
     # Patient

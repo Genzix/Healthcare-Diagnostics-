@@ -333,6 +333,7 @@ class BookAppointmentSerializer(serializers.Serializer):
     family_member_id = serializers.IntegerField(required=False, allow_null=True)
     reason = serializers.CharField(required=False, allow_blank=True, max_length=2000)
     # Lab reports (booking pks) to share for a second opinion.
+    share_health_card = serializers.BooleanField(required=False, default=False)
     booking_ids = serializers.ListField(child=serializers.IntegerField(min_value=1), required=False, default=list, max_length=10)
 
 
@@ -356,10 +357,19 @@ class AppointmentSerializer(serializers.ModelSerializer):
             'id', 'reference', 'doctor', 'patient_name', 'family_member', 'date', 'start_time', 'end_time',
             'start_label', 'mode', 'fee', 'payment_status', 'reason', 'status', 'meeting_link',
             'cancelled_by', 'cancellation_reason', 'reschedule_count', 'can_cancel', 'can_reschedule', 'created_at',
-            'shared_reports',
+            'shared_reports', 'health_card_shared', 'can_share_health_card',
         ]
 
     shared_reports = serializers.SerializerMethodField()
+    health_card_shared = serializers.SerializerMethodField()
+    can_share_health_card = serializers.SerializerMethodField()
+
+    def get_health_card_shared(self, obj):
+        return obj.health_card_shared_at is not None
+
+    def get_can_share_health_card(self, obj):
+        from .services import can_share_health_card
+        return can_share_health_card(obj)
 
     def get_shared_reports(self, obj):
         return [{'id': b.pk, 'booking_id': b.booking_id, 'items': [i.item_name for i in b.items.all()]}

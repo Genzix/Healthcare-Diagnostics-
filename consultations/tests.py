@@ -293,6 +293,182 @@ class PrescriptionTests(Base):
         self.assertEqual(self.send({'medicines': [{}]}).data['code'], 'invalid_medicine')
 
 
+AI = {
+    'chief_complaint': 'Fever for two days', 'history': '', 'doctor_assessment': 'Viral fever', 'diagnosis': 'Viral fever',
+    'allergies': ['Penicillin'], 'current_medicines': ['Telma 40'], 'advice_given': ['Drink fluids', 'Rest'],
+    'follow_up': 'After 3 days', 'follow_up_days': 3,
+    'medicines': [
+        {'raw_text': 'take Dolo 650 twice a day', 'name': 'Dolo 650', 'form': 'TABLET', 'morning': 1, 'afternoon': 0,
+         'night': 1, 'frequency': 'DAILY', 'timing': 'AFTER_FOOD', 'duration_days': 3, 'confidence': 0.95},
+        {'raw_text': 'and cetirizine', 'name': 'Cetirizine', 'form': 'TABLET', 'morning': None, 'afternoon': None,
+         'night': None, 'frequency': 'DAILY', 'timing': 'UNKNOWN', 'duration_days': None, 'confidence': 0.95},
+        {'raw_text': 'azithromycin once daily', 'name': 'Azithromycin', 'form': 'TABLET', 'morning': 1, 'afternoon': 0,
+         'night': 0, 'frequency': 'DAILY', 'timing': 'UNKNOWN', 'duration_days': 3, 'confidence': 0.95},
+    ],
+    'tests': [{'name': 'CBC', 'alt_names': [], 'note': None}, {'name': 'Moon scan', 'alt_names': [], 'note': None}],
+}
+LINES = [{'speaker': 'patient', 'text': 'I have fever since two days'},
+         {'speaker': 'doctor', 'text': 'Take Dolo 650 twice a day and cetirizine. Get a CBC.'}]
+
+
+class LiveDraftTests(Base):
+    def setUp(self):
+        super().setUp()
+        from django.core.cache import cache
+        cache.clear()
+        self.cbc = DiagnosticTest.objects.create(name='CBC', code='CBC01', description='-', base_price=300)
+
+    def ask(self, lines=LINES, transcript=True, client=None):
+        with mock.patch('prescriptions.gemini.is_configured', return_value=True), \
+                mock.patch('consultations.exi.get_call', return_value={'transcript': {'id': 'x'} if transcript else None}), \
+                mock.patch('prescriptions.gemini.generate_json', return_value=(AI, {})) as gen:
+            r = (client or self.as_doctor()).post(f'/api/doctor/appointments/{self.appt.pk}/call/draft/',
+                                                  {'lines': lines}, format='json')
+        return r, gen
+
+    def test_draft_has_only_what_was_said(self):
+        self.start()
+        r, gen = self.ask()
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertIn('Doctor: Take Dolo 650', gen.call_args.args[1][0]['text'])
+        d = r.data['notes']['draft']
+        self.assertEqual(d['diagnosis'], 'Viral fever')
+        self.assertEqual(d['follow_up_date'], (business_today() + dt.timedelta(days=3)).isoformat())
+        dolo, cet, azi = d['medicines']
+        self.assertEqual((dolo['dose_morning'], dolo['dose_night'], dolo['needs_check']), (1.0, 1.0, False))
+        # No dose was said: left empty and flagged, never guessed.
+        self.assertEqual((cet['dose_morning'], cet['duration_days'], cet['needs_check']), (None, None, True))
+        # The model "quoted" something nobody said.
+        self.assertTrue(azi['needs_check'])
+        self.assertEqual([t['test_id'] for t in d['tests']], [self.cbc.pk])
+        self.assertEqual(d['unmatched_tests'], ['Moon scan'])
+        self.assertEqual(r.data['notes']['allergies'], ['Penicillin'])
+
+    def test_stopping_the_transcript_stops_the_ai(self):
+        self.start()
+        r, gen = self.ask(transcript=False)
+        self.assertEqual((r.status_code, r.data['code']), (409, 'transcript_off'))
+        gen.assert_not_called()
+
+    def test_needs_a_live_call_lines_and_the_doctor(self):
+        self.assertEqual(self.ask()[0].data['code'], 'no_live_call')
+        self.start()
+        self.assertEqual(self.ask(lines=[{'speaker': 'stranger', 'text': 'x'}, 'junk'])[0].data['code'], 'nothing_said')
+        self.assertEqual(self.ask(client=self.as_patient())[0].status_code, 403)
+
+    def test_is_throttled(self):
+        self.start()
+        self.assertEqual(self.ask()[0].status_code, 200)
+        r, gen = self.ask()
+        self.assertEqual((r.status_code, r.data['code']), (429, 'too_soon'))
+        gen.assert_not_called()
+
+
+class PatientHistoryTests(Base):
+    def visit(self, days_ago, **kw):
+        kw = {'doctor': self.doctor, 'patient': self.patient, 'patient_name': 'Ravi', 'status': 'COMPLETED', **kw}
+        return DoctorAppointment.objects.create(date=business_today() - dt.timedelta(days=days_ago), mode='VIDEO',
+                                                start_time=dt.time(9, 0), end_time=dt.time(9, 15), **kw)
+
+    def get(self, client=None):
+        return (client or self.as_doctor()).get(f'/api/doctor/appointments/{self.appt.pk}/patient-history/')
+
+    def test_earlier_visits_with_prescriptions_and_running_medicines(self):
+        old = self.visit(10, reason='Cough', doctor_notes='Check BP')
+        services.create_prescription(old, self.doctor, {'diagnosis': 'Bronchitis', 'medicines': [
+            {'name': 'Telma 40', 'dose_morning': 1, 'duration_days': 30}, {'name': 'Syrup X', 'duration_days': 5}]})
+        old.consult_prescriptions.update(created_at=timezone.now() - dt.timedelta(days=10))
+        h = self.get().data['history']
+        self.assertEqual((h['completed_visits'], h['last_visit']), (1, old.date))
+        v = h['visits'][0]
+        self.assertEqual((v['reason'], v['doctor_notes']), ('Cough', 'Check BP'))
+        self.assertEqual(v['prescriptions'][0]['diagnosis'], 'Bronchitis')
+        self.assertEqual([m['name'] for m in h['running_medicines']], ['Telma 40'])
+
+    def test_only_this_person_and_this_doctor(self):
+        from accounts.models import FamilyMember
+        other = Doctor.objects.create(full_name='Other', registration_number='TSMC-2', phone='+919100000009', status='ACTIVE')
+        child = FamilyMember.objects.create(user=self.patient, name='Asha', relationship='CHILD', gender='FEMALE')
+        self.visit(5, doctor=other)
+        self.visit(6, family_member=child, patient_name='Asha')
+        self.visit(7, patient=self.stranger, patient_name='Sita')
+        self.assertEqual(self.get().data['history']['visits'], [])
+        child.delete()  # SET_NULL on her visits must not turn them into Ravi's
+        self.assertEqual(self.get().data['history']['visits'], [])
+
+    def test_patients_and_other_doctors_cannot_read_it(self):
+        self.assertEqual(self.get(self.as_patient()).status_code, 403)
+        u = User.objects.create_user(phone_number='+919100000008', password='docpass123')
+        Doctor.objects.create(full_name='Other', registration_number='TSMC-3', phone='+919100000008', status='ACTIVE', user=u)
+        self.client.force_authenticate(u)
+        self.assertEqual(self.get(self.client).status_code, 404)
+
+
+class HealthCardSharingTests(Base):
+    def setUp(self):
+        super().setUp()
+        from accounts.models import HealthCardProfile, HealthMetricHistory, ensure_health_card_tables
+        ensure_health_card_tables()
+        HealthCardProfile.objects.create(user=self.patient, blood_group='B+', bp_systolic=150, bp_diastolic=95,
+                                         emergency_contact_name='Lakshmi', emergency_contact_phone='9000012345')
+        self.taken = timezone.now() - dt.timedelta(days=90)
+        HealthMetricHistory.objects.create(user=self.patient, category='VITALS', metric_name='bp', metric_value=150,
+                                           secondary_value=95, recorded_at=self.taken)
+
+    def move(self, hours):
+        """Put the slot [hours] from now."""
+        self.appt.refresh_from_db()
+        at = (timezone.now() + dt.timedelta(hours=hours)).astimezone(dt.timezone(dt.timedelta(hours=5, minutes=30)))
+        self.appt.date, self.appt.start_time = at.date(), at.time().replace(microsecond=0)
+        self.appt.end_time = self.appt.start_time
+        self.appt.save()
+
+    def share(self, value, user=None):
+        return self.as_patient(user).post(f'/api/doctor-appointments/{self.appt.pk}/health-card/', {'share': value}, format='json')
+
+    def card(self):
+        return self.as_doctor().get(f'/api/doctor/appointments/{self.appt.pk}/patient-history/').data['history']['health_card']
+
+    def test_hidden_until_the_patient_agrees_and_again_after_they_withdraw(self):
+        self.move(0)
+        self.assertEqual(self.card(), {'state': 'NOT_SHARED', 'opens_at': None, 'readings': []})
+        r = self.share(True)
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertTrue(r.data['appointment']['health_card_shared'])
+        card = self.card()
+        self.assertEqual(card['state'], 'OPEN')
+        self.assertEqual([(x['label'], x['value']) for x in card['readings']],
+                         [('Blood group', 'B+'), ('Blood pressure', '150/95 mmHg')])
+        self.assertEqual(card['readings'][1]['recorded_at'], self.taken)   # an old reading says so
+        self.assertNotIn('Lakshmi', json.dumps(card, default=str))
+        self.share(False)
+        self.assertEqual(self.card()['state'], 'NOT_SHARED')
+
+    def test_only_around_the_consultation(self):
+        self.move(5)
+        self.share(True)
+        self.assertEqual((self.card()['state'], self.card()['readings']), ('NOT_YET', []))
+        self.move(-48)
+        self.assertEqual((self.card()['state'], self.card()['readings']), ('EXPIRED', []))
+        self.assertEqual(self.share(False).status_code, 200)   # withdrawing always works
+        self.assertEqual(self.share(True).data['code'], 'closed')
+        self.move(0)
+        self.share(True)
+        DoctorAppointment.objects.filter(pk=self.appt.pk).update(status='CANCELLED')
+        self.assertEqual(self.card()['readings'], [])
+
+    def test_not_for_family_members_or_by_others(self):
+        from accounts.models import FamilyMember
+        self.move(0)
+        self.assertEqual(self.share(True, self.stranger).status_code, 404)
+        self.assertEqual(self.share('yes').status_code, 400)
+        child = FamilyMember.objects.create(user=self.patient, name='Asha', relationship='CHILD', gender='FEMALE')
+        DoctorAppointment.objects.filter(pk=self.appt.pk).update(family_member=child, patient_name='Asha')
+        self.assertEqual(self.share(True).data['code'], 'health_card_not_shareable')
+        child.delete()
+        self.assertEqual(self.share(True).data['code'], 'health_card_not_shareable')
+
+
 class FcmCallMessageTests(TestCase):
     def test_android_ring_is_data_only_and_short_lived(self):
         from push.fcm import build_message

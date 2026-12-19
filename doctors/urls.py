@@ -15,6 +15,7 @@ urlpatterns = [
     path('api/doctor-appointments/', v.PatientAppointmentListCreateView.as_view(), name='my_appointments'),
     path('api/doctor-appointments/<int:pk>/', v.PatientAppointmentDetailView.as_view(), name='my_appointment'),
     path('api/doctor-appointments/<int:pk>/cancel/', v.PatientAppointmentCancelView.as_view(), name='my_appointment_cancel'),
+    path('api/doctor-appointments/<int:pk>/health-card/', v.PatientHealthCardShareView.as_view(), name='my_appointment_health_card'),
     path('api/doctor-appointments/<int:pk>/reschedule/', v.PatientAppointmentRescheduleView.as_view(), name='my_appointment_reschedule'),
 
     # Doctor portal

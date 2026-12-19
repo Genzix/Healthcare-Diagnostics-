@@ -53,7 +53,7 @@ def text_part(text):
     return {'text': text}
 
 
-def generate_json(system, parts, schema, *, max_tokens=4096, temperature=0.1, retries=2):
+def generate_json(system, parts, schema, *, max_tokens=4096, temperature=0.1, retries=2, timeout=None):
     """
     One structured generation. `parts` is a list of file_part / text_part.
     Returns (data: dict, meta: {model, usage}). Raises GeminiError.
@@ -77,7 +77,7 @@ def generate_json(system, parts, schema, *, max_tokens=4096, temperature=0.1, re
         'generationConfig': generation,
     }
     headers = {'x-goog-api-key': _cfg('GEMINI_API_KEY'), 'Content-Type': 'application/json'}
-    timeout = float(_cfg('GEMINI_TIMEOUT', 60))
+    timeout = float(timeout or _cfg('GEMINI_TIMEOUT', 60))
 
     last = None
     for attempt in range(retries + 1):

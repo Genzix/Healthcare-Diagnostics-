@@ -260,6 +260,9 @@ class DoctorAppointment(models.Model):
     # Second opinion: lab reports (and their AI review) the patient shares with this doctor.
     # The doctor can open them from AI_DOCTOR_ACCESS_MINUTES_BEFORE the slot (default 10).
     shared_bookings = models.ManyToManyField('bookings.Booking', blank=True, related_name='shared_with_appointments')
+    # The patient's consent to show this doctor their health card, for this appointment only, in the same
+    # window as shared reports. Blank = not shared. The card is the account holder's, never a family member's.
+    health_card_shared_at = models.DateTimeField(null=True, blank=True)
     reports_prep_notified_at = models.DateTimeField(null=True, blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)

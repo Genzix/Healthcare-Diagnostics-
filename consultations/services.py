@@ -20,9 +20,9 @@ from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
 
 from doctors.models import MODE_VIDEO, DoctorAppointment
-from medications.models import FORMS, FREQUENCIES, TIMINGS, Medication, local_today
+from medications.models import FORMS, FREQUENCIES, TIMINGS, Medication, format_dose, local_today
 
-from . import exi
+from . import exi, notes
 from .models import (
     ConsultationCall,
     ConsultationMedicine,
@@ -321,29 +321,6 @@ def handle_webhook(event):
 
 # ─────────────────────────────── AI notes for the doctor ───────────────────────────────
 
-SUMMARY_SYSTEM = (
-    "You write clinical notes from a doctor-patient video consultation transcript, for the DOCTOR to review. "
-    "Only use what was said. Never add diagnoses, medicines, doses or tests that were not said. "
-    "If something is unclear or was not discussed, leave it empty. The transcript comes from automatic "
-    "speech-to-text and may contain errors. Write in English, briefly."
-)
-
-SUMMARY_SCHEMA = {
-    'type': 'OBJECT',
-    'properties': {
-        'chief_complaint': {'type': 'STRING'},
-        'history': {'type': 'STRING'},
-        'doctor_assessment': {'type': 'STRING'},
-        'advice_given': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
-        'medicines_mentioned': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
-        'tests_mentioned': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
-        'follow_up': {'type': 'STRING'},
-    },
-    'required': ['chief_complaint', 'history', 'doctor_assessment', 'advice_given',
-                 'medicines_mentioned', 'tests_mentioned', 'follow_up'],
-}
-
-
 def schedule_summary(t):
     mode = _cfg('CONSULT_SUMMARY_RUN_MODE', 'thread')  # thread | sync | off
     if mode == 'sync':
@@ -357,14 +334,6 @@ def schedule_summary(t):
         transaction.on_commit(lambda: threading.Thread(target=target, name=f'consult-summary-{t.pk}', daemon=True).start())
 
 
-def transcript_text(t):
-    out = []
-    for l in t.lines:
-        who = {'doctor': 'Doctor', 'patient': 'Patient'}.get(l.get('speaker'), l.get('speaker_name') or 'Someone')
-        out.append(f"{who}: {l.get('text', '')}")
-    return '\n'.join(out)
-
-
 def summarize(transcript_id):
     from prescriptions import gemini
     t = ConsultationTranscript.objects.get(pk=transcript_id)
@@ -373,8 +342,7 @@ def summarize(transcript_id):
         t.save(update_fields=['summary_status'])
         return t
     try:
-        data, _meta = gemini.generate_json(SUMMARY_SYSTEM, [gemini.text_part(transcript_text(t))], SUMMARY_SCHEMA,
-                                           max_tokens=2048)
+        data = notes.read(t.lines)
     except gemini.GeminiError as e:
         t.summary_status, t.summary_error = ConsultationTranscript.FAILED, e.message[:300]
         t.save(update_fields=['summary_status', 'summary_error'])
@@ -382,6 +350,38 @@ def summarize(transcript_id):
     t.summary, t.summary_status, t.summary_error = data, ConsultationTranscript.READY, ''
     t.save(update_fields=['summary', 'summary_status', 'summary_error'])
     return t
+
+
+DRAFT_EVERY_SECONDS = 8
+
+
+def live_draft(call, raw_lines):
+    """
+    The prescription so far, read from the conversation while the call is on. Stateless: the doctor's
+    app sends the lines it has and merges the answer into the form; nothing is stored.
+    """
+    from django.core.cache import cache
+
+    from prescriptions import gemini
+    if not gemini.is_configured():
+        raise ConsultationError('AI notes are not set up.', 'ai_unavailable', 503)
+    lines = notes.clean_lines(raw_lines)
+    if not lines:
+        raise ConsultationError('Nothing has been said yet.', 'nothing_said')
+    if not cache.add(f'consult-draft:{call.pk}', 1, DRAFT_EVERY_SECONDS):
+        raise ConsultationError('Please wait a few seconds.', 'too_soon', 429)
+    try:
+        # Either side can stop the transcript: that also stops the AI from reading along.
+        transcribing = bool(exi.get_call(call.exi_call_id).get('transcript'))
+    except exi.ExiError as e:
+        raise ConsultationError(e.message, e.code, e.status)
+    if not transcribing:
+        raise ConsultationError('The transcript is off.', 'transcript_off', 409)
+    try:
+        return notes.read(lines, retries=0, timeout=25)
+    except gemini.GeminiError as e:
+        logger.warning('live draft for call %s failed: %s', call.pk, e.message)
+        raise ConsultationError('AI notes are busy. They will catch up.', 'ai_failed', 502)
 
 
 # ─────────────────────────────── prescriptions ───────────────────────────────
@@ -469,7 +469,7 @@ def create_prescription(appt, doctor, data):
     found = DiagnosticTest.objects.in_bulk(ids)
     if len(found) != len(ids):
         raise ConsultationError('Some tests are not in the catalogue.', 'invalid_test')
-    notes = dict(reversed(wanted))  # first note per test wins
+    test_notes = dict(reversed(wanted))  # first note per test wins
 
     with transaction.atomic():
         rx = ConsultationPrescription.objects.create(
@@ -479,7 +479,7 @@ def create_prescription(appt, doctor, data):
         for m in meds:
             m.prescription = rx
         ConsultationMedicine.objects.bulk_create(meds)
-        SuggestedTest.objects.bulk_create([SuggestedTest(prescription=rx, test=found[i], note=notes[i]) for i in ids])
+        SuggestedTest.objects.bulk_create([SuggestedTest(prescription=rx, test=found[i], note=test_notes[i]) for i in ids])
 
         from bookings.notifications import notify
         parts = []
@@ -572,26 +572,30 @@ def call_payload(call, *, for_doctor):
     return out
 
 
+def medicine_payload(m):
+    return {
+        'id': m.pk, 'name': m.name, 'generic_name': m.generic_name, 'form': m.form, 'strength': m.strength,
+        'dose': '-'.join(format_dose(d) for d in (m.dose_morning, m.dose_afternoon, m.dose_night)),
+        'dose_morning': m.dose_morning, 'dose_afternoon': m.dose_afternoon, 'dose_night': m.dose_night,
+        'frequency': m.frequency, 'timing': m.timing, 'instructions': m.instructions,
+        'duration_days': m.duration_days, 'quantity': m.quantity,
+    }
+
+
 def prescription_payload(rx):
     from prescriptions.engine import test_brief
-    from medications.models import format_dose
     return {
         'id': rx.pk, 'doctor': rx.doctor.display_name, 'created_at': rx.created_at,
         'during_call': bool(rx.call_id and rx.call and rx.call.answered_at and rx.call.answered_at <= rx.created_at
                             and (rx.call.ended_at is None or rx.created_at <= rx.call.ended_at)),
         'diagnosis': rx.diagnosis, 'advice': rx.advice, 'follow_up_date': rx.follow_up_date,
         'medicines': [
-            {'id': m.pk, 'name': m.name, 'generic_name': m.generic_name, 'form': m.form, 'strength': m.strength,
-             'dose': '-'.join(format_dose(d) for d in (m.dose_morning, m.dose_afternoon, m.dose_night)),
-             'dose_morning': m.dose_morning, 'dose_afternoon': m.dose_afternoon, 'dose_night': m.dose_night,
-             'frequency': m.frequency, 'timing': m.timing, 'instructions': m.instructions,
-             'duration_days': m.duration_days, 'quantity': m.quantity,
-             'added_to_my_medicines': m.added_medication_id is not None}
+            {**medicine_payload(m), 'added_to_my_medicines': m.added_medication_id is not None}
             for m in rx.medicines.all()
         ],
         'suggested_tests': [
             {**test_brief(s.test), 'note': s.note, 'added_to_cart': s.added_to_cart_at is not None}
-            for s in rx.suggested_tests.select_related('test')
+            for s in rx.suggested_tests.all()
         ],
     }
 
@@ -605,5 +609,5 @@ def consultation_payload(appt, *, for_doctor):
         'live_call': call_payload(live, for_doctor=for_doctor) if live else None,
         'calls': [call_payload(c, for_doctor=for_doctor) for c in calls],
         'prescriptions': [prescription_payload(rx) for rx in
-                          appt.consult_prescriptions.select_related('doctor', 'call').prefetch_related('medicines')],
+                          appt.consult_prescriptions.select_related('doctor', 'call').prefetch_related('medicines', 'suggested_tests__test')],
     }
