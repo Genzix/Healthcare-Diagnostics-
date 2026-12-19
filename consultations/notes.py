@@ -16,6 +16,8 @@ import re
 
 from medications.models import FORMS, FREQUENCIES, TIMINGS, local_today
 
+from . import allergies
+
 MAX_LINES = 800
 MAX_CHARS = 40_000
 SURE = 0.8
@@ -174,7 +176,7 @@ def build(raw, text, day=None):
         'chief_complaint': _s(raw.get('chief_complaint'), 500),
         'history': _s(raw.get('history'), 2000),
         'doctor_assessment': _s(raw.get('doctor_assessment'), 1000),
-        'allergies': _strings(raw.get('allergies')),
+        'allergies': allergies.real(_strings(raw.get('allergies'))),
         'current_medicines': _strings(raw.get('current_medicines')),
         'advice_given': advice,
         'medicines_mentioned': [m['name'] for m in meds],

@@ -33,7 +33,7 @@ from doctors.models import DoctorAppointment
 from doctors.views import IsDoctor
 
 from . import exi, history, services
-from .models import ConsultationCall, ConsultationPrescription, ConsultationRecording, ExiWebhookDelivery
+from .models import ConsultationCall, ConsultationPrescription, ConsultationRecording, ConsultationTranscript, ExiWebhookDelivery
 from .services import ConsultationError
 
 logger = logging.getLogger(__name__)
@@ -44,7 +44,7 @@ def ok(payload=None, http_status=status.HTTP_200_OK):
 
 
 def err(e):
-    return Response({'success': False, 'code': e.code, 'message': e.message}, status=e.status)
+    return Response({'success': False, 'code': e.code, 'message': e.message, **e.extra}, status=e.status)
 
 
 def _flag(v):
@@ -149,7 +149,9 @@ class DoctorPrescriptionView(Base):
       "follow_up_date": "2026-12-24",
       "medicines": [{"name": "Dolo 650", "form": "TABLET", "dose_morning": 1, "dose_night": 1,
                      "timing": "AFTER_FOOD", "duration_days": 3}],
-      "tests": [{"test_id": 12, "note": "fasting"}, 15]
+      "tests": [{"test_id": 12, "note": "fasting"}, 15],
+      "allergies": ["Penicillin"],       // heard in the live notes
+      "allergies_checked": true          // send despite a 409 allergy_warning {conflicts: [{medicine, allergy, reason}]}
     }"""
     permission_classes = [IsDoctor]
 
@@ -157,6 +159,17 @@ class DoctorPrescriptionView(Base):
         appt = _doctor_appt(request, pk)
         rx = services.create_prescription(appt, request.doctor, request.data)
         return ok({'prescription': services.prescription_payload(rx)}, status.HTTP_201_CREATED)
+
+
+class DoctorNotesRetryView(Base):
+    """POST transcripts/<id>/notes/ — write the AI notes again after they failed."""
+    permission_classes = [IsDoctor]
+
+    def post(self, request, pk, t_id):
+        appt = _doctor_appt(request, pk)
+        services.retry_summary(get_object_or_404(
+            ConsultationTranscript.objects.select_related('call__appointment'), pk=t_id, call__appointment=appt))
+        return ok({}, status.HTTP_202_ACCEPTED)
 
 
 class DoctorRecordingView(Base):
@@ -205,6 +218,18 @@ class PatientCallStopView(Base):
     def post(self, request, pk, what):
         call = _live(_patient_appt(request, pk))
         return ok({'result': services.toggle(call, what, 'stop', 'patient')})
+
+
+class PatientAINotesConsentView(Base):
+    """POST call/ai-notes/ {"agree": true|false} — may this consultation be transcribed and read by AI?
+    Ask while live_call.transcribe is true and ai_consent is null. Can be changed at any time."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        agree = request.data.get('agree')
+        if not isinstance(agree, bool):
+            raise ConsultationError('agree must be true or false.')
+        return ok({'transcribing': services.set_ai_consent(_patient_appt(request, pk), agree), 'ai_consent': agree})
 
 
 def _patient_rx(request, pk, rx_id):

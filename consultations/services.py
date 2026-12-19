@@ -22,8 +22,9 @@ from django.utils.dateparse import parse_date, parse_datetime
 from doctors.models import MODE_VIDEO, DoctorAppointment
 from medications.models import FORMS, FREQUENCIES, TIMINGS, Medication, format_dose, local_today
 
-from . import exi, notes
+from . import allergies, exi, notes
 from .models import (
+    AINotesConsent,
     ConsultationCall,
     ConsultationMedicine,
     ConsultationPrescription,
@@ -36,8 +37,9 @@ logger = logging.getLogger(__name__)
 
 
 class ConsultationError(Exception):
-    def __init__(self, message, code='invalid', status=400):
+    def __init__(self, message, code='invalid', status=400, extra=None):
         super().__init__(message)
+        self.extra = extra or {}
         self.message = message
         self.code = code
         self.status = status
@@ -84,6 +86,36 @@ def live_call(appt):
     return appt.calls.filter(status__in=ConsultationCall.LIVE).first()
 
 
+# ─────────────────────────────── the patient's consent to AI notes ───────────────────────────────
+
+def ai_consent(appt):
+    """True / False, or None while the patient has not decided."""
+    row = AINotesConsent.objects.filter(appointment=appt).first()
+    return row.agreed if row else None
+
+
+def _save_ai_consent(appt, agreed):
+    AINotesConsent.objects.update_or_create(appointment=appt, defaults={'agreed': agreed, 'decided_at': timezone.now()})
+
+
+def set_ai_consent(appt, agreed):
+    """
+    The patient decides. Yes starts the transcript if the doctor asked for one; no stops it. The decision
+    is kept even when the call service cannot be reached. Returns whether a transcript is running.
+    """
+    _save_ai_consent(appt, agreed)
+    call = live_call(appt)
+    if call is None or (agreed and not call.transcribe):
+        return False
+    try:
+        exi.transcript(call.exi_call_id, 'start' if agreed else 'stop',
+                       by=doctor_external_id(appt.doctor) if agreed else patient_external_id(appt))
+    except exi.ExiError as e:
+        logger.warning('transcript %s after consent failed for call %s: %s', 'start' if agreed else 'stop', call.pk, e.message)
+        return False
+    return agreed
+
+
 def start_call(appt, *, call_type='video', record=False, transcribe=False):
     """The doctor calls the patient. Returns (call, doctor_participant_token)."""
     if not exi.is_configured():
@@ -106,7 +138,7 @@ def start_call(appt, *, call_type='video', record=False, transcribe=False):
             external_ref=external_ref(appt),
             host={'external_id': doctor_external_id(appt.doctor), 'name': appt.doctor.display_name},
             guest={'external_id': patient_external_id(appt), 'name': appt.patient_name},
-            call_type=call_type, record=bool(record), transcribe=bool(transcribe),
+            call_type=call_type, record=bool(record), transcribe=bool(transcribe) and ai_consent(appt) is True,
             metadata={'appointment': appt.reference},
         )
     except exi.ExiError as e:
@@ -151,6 +183,16 @@ def toggle(call, what, action, role):
         raise ConsultationError('Only the doctor can start this.', 'forbidden', 403)
     appt = call.appointment
     by = doctor_external_id(appt.doctor) if role == 'doctor' else patient_external_id(appt)
+    if what == 'transcript' and role == 'patient':
+        _save_ai_consent(appt, False)
+    if what == 'transcript' and action == 'start':
+        consent = ai_consent(appt)
+        if consent is False:
+            raise ConsultationError('The patient said no to the transcript and AI notes. They can turn them on from '
+                                    'their side.', 'consent_declined', 409)
+        if consent is None:
+            ConsultationCall.objects.filter(pk=call.pk).update(transcribe=True)  # the patient's app now asks
+            raise ConsultationError('Asked the patient. It starts as soon as they agree.', 'consent_needed', 409)
     fn = exi.recording if what == 'recording' else exi.transcript
     try:
         return fn(call.exi_call_id, action, by=by)
@@ -322,6 +364,8 @@ def handle_webhook(event):
 # ─────────────────────────────── AI notes for the doctor ───────────────────────────────
 
 def schedule_summary(t):
+    t.summary_requested_at = timezone.now()
+    t.save(update_fields=['summary_requested_at'])
     mode = _cfg('CONSULT_SUMMARY_RUN_MODE', 'thread')  # thread | sync | off
     if mode == 'sync':
         transaction.on_commit(lambda: summarize(t.pk))
@@ -336,7 +380,11 @@ def schedule_summary(t):
 
 def summarize(transcript_id):
     from prescriptions import gemini
-    t = ConsultationTranscript.objects.get(pk=transcript_id)
+    t = ConsultationTranscript.objects.select_related('call__appointment').get(pk=transcript_id)
+    if ai_consent(t.call.appointment) is not True:
+        t.summary_status = ConsultationTranscript.SKIPPED
+        t.save(update_fields=['summary_status'])
+        return t
     if not gemini.is_configured():
         t.summary_status = ConsultationTranscript.DISABLED
         t.save(update_fields=['summary_status'])
@@ -347,9 +395,35 @@ def summarize(transcript_id):
         t.summary_status, t.summary_error = ConsultationTranscript.FAILED, e.message[:300]
         t.save(update_fields=['summary_status', 'summary_error'])
         return t
+    except Exception:
+        logger.exception('AI notes for transcript %s failed', t.pk)
+        t.summary_status, t.summary_error = ConsultationTranscript.FAILED, 'Unexpected error'
+        t.save(update_fields=['summary_status', 'summary_error'])
+        return t
     t.summary, t.summary_status, t.summary_error = data, ConsultationTranscript.READY, ''
     t.save(update_fields=['summary', 'summary_status', 'summary_error'])
     return t
+
+
+SUMMARY_STALE = dt.timedelta(minutes=5)
+
+
+def summary_status(t):
+    """PENDING for too long means the worker died: call it FAILED, so it can be tried again."""
+    if t.summary_status == ConsultationTranscript.PENDING and \
+            timezone.now() - (t.summary_requested_at or t.created_at) > SUMMARY_STALE:
+        return ConsultationTranscript.FAILED
+    return t.summary_status
+
+
+def retry_summary(t):
+    if summary_status(t) not in (ConsultationTranscript.FAILED, ConsultationTranscript.DISABLED) or not t.lines:
+        raise ConsultationError('There is nothing to try again.', 'nothing_to_retry', 409)
+    if ai_consent(t.call.appointment) is not True:
+        raise ConsultationError('The patient has not agreed to AI notes.', 'consent_needed', 409)
+    t.summary_status, t.summary_error = ConsultationTranscript.PENDING, ''
+    t.save(update_fields=['summary_status', 'summary_error'])
+    schedule_summary(t)
 
 
 DRAFT_EVERY_SECONDS = 8
@@ -365,6 +439,8 @@ def live_draft(call, raw_lines):
     from prescriptions import gemini
     if not gemini.is_configured():
         raise ConsultationError('AI notes are not set up.', 'ai_unavailable', 503)
+    if ai_consent(call.appointment) is not True:
+        raise ConsultationError('The patient has not agreed to AI notes.', 'transcript_off', 409)
     lines = notes.clean_lines(raw_lines)
     if not lines:
         raise ConsultationError('Nothing has been said yet.', 'nothing_said')
@@ -420,7 +496,7 @@ def _medicine(raw, position):
             raise ConsultationError(f'{key} must be one of {", ".join(allowed)}.', 'invalid_medicine')
         return v
 
-    return ConsultationMedicine(
+    med = ConsultationMedicine(
         position=position,
         name=str(raw['name']).strip()[:120],
         generic_name=str(raw.get('generic_name') or '').strip()[:120],
@@ -435,6 +511,20 @@ def _medicine(raw, position):
         duration_days=_small_int(raw.get('duration_days'), 'duration_days'),
         quantity=_small_int(raw.get('quantity'), 'quantity'),
     )
+    if not (med.dose_morning or med.dose_afternoon or med.dose_night or med.instructions or med.frequency == 'AS_NEEDED'):
+        raise ConsultationError(f'Add a dose or an instruction for {med.name}.', 'dose_missing')
+    return med
+
+
+def known_allergies(appt):
+    """Allergies this patient mentioned to this doctor, in this or an earlier consultation."""
+    from .history import same_patient
+    found = []
+    for summary in ConsultationTranscript.objects.filter(
+            call__appointment__in=same_patient(appt), summary_status=ConsultationTranscript.READY,
+    ).order_by('-created_at').values_list('summary', flat=True)[:50]:
+        found += (summary or {}).get('allergies') or []
+    return list(dict.fromkeys(allergies.real(found)))
 
 
 def create_prescription(appt, doctor, data):
@@ -458,6 +548,14 @@ def create_prescription(appt, doctor, data):
             raise ConsultationError('follow_up_date must be YYYY-MM-DD.')
 
     meds = [_medicine(m, i) for i, m in enumerate(medicines)]
+    if data.get('allergies_checked') is not True:
+        heard = data.get('allergies') if isinstance(data.get('allergies'), list) else []  # from the live notes, not stored yet
+        clash = allergies.conflicts([str(a)[:200] for a in heard[:20]] + known_allergies(appt),
+                                    [{'name': m.name, 'generic_name': m.generic_name} for m in meds])
+        if clash:
+            raise ConsultationError('Possible allergy: ' + '; '.join(
+                f"{c['medicine']} (patient mentioned {c['allergy']})" for c in clash) + '.', 'allergy_warning', 409,
+                extra={'conflicts': clash})
     wanted = []
     for raw in tests:
         raw = raw if isinstance(raw, dict) else {'test_id': raw}
@@ -567,7 +665,7 @@ def call_payload(call, *, for_doctor):
         item = {'id': t.pk, 'lines': t.lines, 'started_at': t.started_at, 'stopped_at': t.stopped_at}
         if for_doctor:
             # An AI draft from speech-to-text: for the doctor to check, not advice for the patient.
-            item.update(summary=t.summary or None, summary_status=t.summary_status)
+            item.update(summary=t.summary or None, summary_status=summary_status(t))
         out['transcripts'].append(item)
     return out
 
@@ -605,6 +703,7 @@ def consultation_payload(appt, *, for_doctor):
     live = next((c for c in calls if c.is_live), None)
     return {
         'appointment_id': appt.pk, 'reference': appt.reference,
+        'ai_consent': ai_consent(appt),
         'calls_enabled': exi.is_configured() and appt.mode == MODE_VIDEO,
         'live_call': call_payload(live, for_doctor=for_doctor) if live else None,
         'calls': [call_payload(c, for_doctor=for_doctor) for c in calls],

@@ -96,7 +96,7 @@ def shared_health_card(appt):
 
 
 def patient_history(appt):
-    from .services import prescription_payload
+    from .services import known_allergies, prescription_payload
     today = local_today()
     rx_qs = (ConsultationPrescription.objects.select_related('doctor', 'call')
              .prefetch_related('medicines', 'suggested_tests__test'))
@@ -111,6 +111,7 @@ def patient_history(appt):
     return {
         'patient': {'name': appt.patient_name, 'age': appt.patient_age, 'gender': appt.patient_gender,
                     'is_family_member': appt.family_member_id is not None},
+        'allergies': known_allergies(appt),
         'health_card': shared_health_card(appt),
         'completed_visits': total,
         'last_visit': last.date if last else None,

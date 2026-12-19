@@ -17,7 +17,7 @@ from medications.models import Medication
 from partners.models import business_today
 
 from . import services
-from .models import ConsultationCall, ConsultationRecording, ConsultationTranscript, ExiWebhookDelivery, SuggestedTest
+from .models import AINotesConsent, ConsultationCall, ConsultationRecording, ConsultationTranscript, ExiWebhookDelivery, SuggestedTest
 
 User = get_user_model()
 SECRET = 'whsec-test'
@@ -57,6 +57,9 @@ class Base(TestCase):
         self.client.force_authenticate(user or self.patient)
         return self.client
 
+    def agree(self, agreed=True):
+        AINotesConsent.objects.update_or_create(appointment=self.appt, defaults={'agreed': agreed, 'decided_at': timezone.now()})
+
     def start(self, **body):
         with mock.patch('consultations.exi.start_call', return_value=_exi_call()) as exi_start, \
                 self.captureOnCommitCallbacks(execute=True):
@@ -75,6 +78,7 @@ class Base(TestCase):
 
 class CallTests(Base):
     def test_doctor_calls_patient_and_phone_rings(self):
+        self.agree()
         r, exi_start = self.start(record=True, transcribe=True)
         self.assertEqual(r.status_code, 201, r.data)
         self.assertEqual(r.data['participant_token'], 'host-token')
@@ -214,6 +218,7 @@ class WebhookTests(Base):
         self.assertEqual(ExiWebhookDelivery.objects.count(), 1)
 
     def test_transcript_maps_speakers_and_gets_an_ai_draft(self):
+        self.agree()
         lines = [
             {'speaker_external_id': f'doctor-{self.doctor.pk}', 'speaker_name': 'Dr Anita', 'text': 'Any fever?',
              'spoken_at': '2026-12-17T10:02:00+00:00'},
@@ -317,6 +322,7 @@ class LiveDraftTests(Base):
         from django.core.cache import cache
         cache.clear()
         self.cbc = DiagnosticTest.objects.create(name='CBC', code='CBC01', description='-', base_price=300)
+        self.agree()
 
     def ask(self, lines=LINES, transcript=True, client=None):
         with mock.patch('prescriptions.gemini.is_configured', return_value=True), \
@@ -376,7 +382,7 @@ class PatientHistoryTests(Base):
     def test_earlier_visits_with_prescriptions_and_running_medicines(self):
         old = self.visit(10, reason='Cough', doctor_notes='Check BP')
         services.create_prescription(old, self.doctor, {'diagnosis': 'Bronchitis', 'medicines': [
-            {'name': 'Telma 40', 'dose_morning': 1, 'duration_days': 30}, {'name': 'Syrup X', 'duration_days': 5}]})
+            {'name': 'Telma 40', 'dose_morning': 1, 'duration_days': 30}, {'name': 'Syrup X', 'dose_night': 1, 'duration_days': 5}]})
         old.consult_prescriptions.update(created_at=timezone.now() - dt.timedelta(days=10))
         h = self.get().data['history']
         self.assertEqual((h['completed_visits'], h['last_visit']), (1, old.date))
@@ -402,6 +408,113 @@ class PatientHistoryTests(Base):
         Doctor.objects.create(full_name='Other', registration_number='TSMC-3', phone='+919100000008', status='ACTIVE', user=u)
         self.client.force_authenticate(u)
         self.assertEqual(self.get(self.client).status_code, 404)
+
+
+class AINotesConsentTests(Base):
+    def decide(self, agree, user=None):
+        with mock.patch('consultations.exi.transcript', return_value={}) as tr:
+            r = self.as_patient(user).post(f'/api/doctor-appointments/{self.appt.pk}/call/ai-notes/', {'agree': agree}, format='json')
+        return r, tr
+
+    def doctor_starts(self):
+        with mock.patch('consultations.exi.transcript', return_value={}) as tr:
+            return self.as_doctor().post(f'/api/doctor/appointments/{self.appt.pk}/call/transcript/start/'), tr
+
+    def test_nothing_is_transcribed_until_the_patient_agrees(self):
+        _r, exi_start = self.start(transcribe=True)
+        self.assertFalse(exi_start.call_args.kwargs['transcribe'])
+        c = self.as_patient().get(f'/api/doctor-appointments/{self.appt.pk}/consultation/').data['consultation']
+        self.assertEqual((c['ai_consent'], c['live_call']['transcribe']), (None, True))   # so the app asks
+        r, tr = self.decide(True)
+        self.assertTrue(r.data['transcribing'])
+        self.assertEqual(tr.call_args.args[1], 'start')
+
+    def test_doctor_cannot_start_it_around_the_patient(self):
+        self.start()
+        r, tr = self.doctor_starts()
+        self.assertEqual((r.status_code, r.data['code']), (409, 'consent_needed'))
+        tr.assert_not_called()
+        self.assertTrue(ConsultationCall.objects.get().transcribe)
+        r, tr = self.decide(False)
+        self.assertEqual(tr.call_args.args[1], 'stop')
+        r, tr = self.doctor_starts()
+        self.assertEqual(r.data['code'], 'consent_declined')
+        tr.assert_not_called()
+        self.decide(True)
+        self.assertEqual(self.doctor_starts()[0].status_code, 200)
+
+    def test_stopping_the_transcript_takes_the_consent_back(self):
+        self.agree()
+        self.start(transcribe=True)
+        with mock.patch('consultations.exi.transcript', return_value={}):
+            self.as_patient().post(f'/api/doctor-appointments/{self.appt.pk}/call/transcript/stop/')
+        self.assertIs(services.ai_consent(self.appt), False)
+
+    def test_no_ai_notes_without_consent_and_only_the_patient_decides(self):
+        self.start()
+        with mock.patch('prescriptions.gemini.is_configured', return_value=True), \
+                mock.patch('prescriptions.gemini.generate_json') as gen:
+            self.hook('transcript.ready', {'call_id': str(ConsultationCall.objects.get().exi_call_id), 'transcript_id': str(uuid.uuid4()),
+                                           'lines': [{'speaker_external_id': f'doctor-{self.doctor.pk}', 'text': 'Hi'}]})
+        gen.assert_not_called()
+        self.assertEqual(ConsultationTranscript.objects.get().summary_status, 'SKIPPED')
+        self.assertEqual(self.decide(True, self.stranger)[0].status_code, 404)
+        self.assertEqual(self.decide('yes')[0].status_code, 400)
+
+
+class NotesRetryTests(Base):
+    def test_failed_or_stuck_notes_can_be_written_again(self):
+        self.agree()
+        self.start()
+        t = ConsultationTranscript.objects.create(call=ConsultationCall.objects.get(), exi_transcript_id=uuid.uuid4(),
+                                                  lines=LINES, summary_requested_at=timezone.now())
+        url = f'/api/doctor/appointments/{self.appt.pk}/transcripts/{t.pk}/notes/'
+        self.assertEqual(self.as_doctor().post(url).status_code, 409)   # still being written
+        ConsultationTranscript.objects.update(summary_requested_at=timezone.now() - dt.timedelta(minutes=6))
+        doc = self.as_doctor().get(f'/api/doctor/appointments/{self.appt.pk}/consultation/').data['consultation']
+        self.assertEqual(doc['calls'][0]['transcripts'][0]['summary_status'], 'FAILED')
+        for effect, status in ((ValueError('boom'), 'FAILED'), ([(AI, {})], 'READY')):
+            with mock.patch('prescriptions.gemini.is_configured', return_value=True), \
+                    mock.patch('prescriptions.gemini.generate_json', side_effect=effect), \
+                    self.captureOnCommitCallbacks(execute=True):
+                self.assertEqual(self.as_doctor().post(url).status_code, 202)
+            t.refresh_from_db()
+            self.assertEqual(t.summary_status, status)
+
+
+class SafetyTests(Base):
+    def send(self, medicines, **kw):
+        return self.as_doctor().post(f'/api/doctor/appointments/{self.appt.pk}/prescriptions/', {'medicines': medicines, **kw}, format='json')
+
+    def test_families_and_brands(self):
+        from .allergies import conflicts
+        hit = lambda allergy, name, generic='': bool(conflicts([allergy], [{'name': name, 'generic_name': generic}]))
+        for allergy, name in (('Penicillin', 'Augmentin 625'), ('allergic to penicillin', 'Amoxicillin'), ('Penicillin', 'Cefixime 200'),
+                              ('sulfa drugs', 'Septran'), ('Brufen', 'Voveran 50'), ('Cetirizine', 'cetirizine 10mg')):
+            self.assertTrue(hit(allergy, name), (allergy, name))
+        self.assertTrue(hit('Penicillin', 'Some brand', 'Amoxicillin'))
+        for allergy, name in (('Penicillin', 'Dolo 650'), ('Penicillin', 'Azithral'), ('No known allergies', 'Augmentin'),
+                              ('peanuts', 'Dolo'), ('folic acid', 'Mefenamic acid')):
+            self.assertFalse(hit(allergy, name), (allergy, name))
+
+    def test_allergy_stops_the_send_until_the_doctor_confirms(self):
+        mox = [{'name': 'Mox 500', 'dose_morning': 1}]
+        r = self.send(mox, allergies=['Penicillin'])
+        self.assertEqual((r.status_code, r.data['code'], r.data['conflicts'][0]['medicine']), (409, 'allergy_warning', 'Mox 500'))
+        self.assertEqual(self.appt.consult_prescriptions.count(), 0)
+        self.assertEqual(self.send(mox, allergies=['Penicillin'], allergies_checked=True).status_code, 201)
+
+    def test_allergy_from_an_earlier_visit_is_remembered(self):
+        old = DoctorAppointment.objects.create(doctor=self.doctor, patient=self.patient, patient_name='Ravi', mode='VIDEO', status='COMPLETED',
+                                               date=business_today() - dt.timedelta(days=9), start_time=dt.time(9), end_time=dt.time(9, 15))
+        call = ConsultationCall.objects.create(appointment=old, exi_call_id=uuid.uuid4(), status='ended')
+        ConsultationTranscript.objects.create(call=call, exi_transcript_id=uuid.uuid4(), summary={'allergies': ['Penicillin']}, summary_status='READY')
+        self.assertEqual(self.send([{'name': 'Augmentin', 'dose_morning': 1}]).data['code'], 'allergy_warning')
+
+    def test_a_medicine_needs_a_dose_or_an_instruction(self):
+        self.assertEqual(self.send([{'name': 'Cetirizine'}]).data['code'], 'dose_missing')
+        self.assertEqual(self.send([{'name': 'Cream', 'instructions': 'Thin layer at night'}]).status_code, 201)
+        self.assertEqual(self.send([{'name': 'ORS', 'frequency': 'AS_NEEDED'}]).status_code, 201)
 
 
 class HealthCardSharingTests(Base):

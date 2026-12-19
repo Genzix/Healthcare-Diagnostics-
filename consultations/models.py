@@ -30,7 +30,7 @@ class ConsultationCall(models.Model):
     call_type = models.CharField(max_length=5, choices=[('video', 'Video'), ('voice', 'Voice')], default='video')
     status = models.CharField(max_length=10, choices=STATUS_CHOICES, default=RINGING, db_index=True)
     record = models.BooleanField(default=False, help_text="Recording started on its own once both are in")
-    transcribe = models.BooleanField(default=False, help_text="Transcript started on its own once both are in")
+    transcribe = models.BooleanField(default=False, help_text="The doctor wants a transcript; it starts once the patient agrees")
     created_at = models.DateTimeField(auto_now_add=True)
     answered_at = models.DateTimeField(null=True, blank=True)
     ended_at = models.DateTimeField(null=True, blank=True)
@@ -61,6 +61,14 @@ class ConsultationRecording(models.Model):
         ordering = ['created_at']
 
 
+class AINotesConsent(models.Model):
+    """The patient's yes or no, per appointment, to being transcribed and to an AI (Google Gemini) reading
+    it to write notes for their doctor. No row = not asked yet = no transcript and no AI."""
+    appointment = models.OneToOneField('doctors.DoctorAppointment', on_delete=models.CASCADE, related_name='ai_notes_consent')
+    agreed = models.BooleanField()
+    decided_at = models.DateTimeField()
+
+
 class ConsultationTranscript(models.Model):
     """What was said (from live captions on each phone), and the AI's draft notes for the doctor."""
     PENDING, READY, FAILED, DISABLED, SKIPPED = 'PENDING', 'READY', 'FAILED', 'DISABLED', 'SKIPPED'
@@ -74,6 +82,7 @@ class ConsultationTranscript(models.Model):
     summary = models.JSONField(default=dict, blank=True)
     summary_status = models.CharField(max_length=10, default=PENDING)
     summary_error = models.CharField(max_length=300, blank=True)
+    summary_requested_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
